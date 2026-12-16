@@ -3,6 +3,8 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  ChevronDown,
+  ChevronRight,
   Plus,
   Search,
   Trash2,
@@ -25,8 +27,12 @@ import {
   type BaseUnit,
   type ItemCategory,
   type ItemRow,
+  type MenuItemViewRow,
+  type RecipeKind,
   type RecipeLineInput,
   type RecipeLineRow,
+  type RecipeLineType,
+  type RecipeRow,
 } from '../lib/types';
 import { ErrorBanner } from './StateViews';
 
@@ -64,7 +70,10 @@ function makeQuickRow(initialName = ''): QuickIngredientRow {
 
 export interface DraftIngredientLine {
   localId: string;
+  line_type: RecipeLineType;
   item_id: string;
+  preparation_recipe_id: string;
+  component_menu_item_id: string;
   quantity: string;
   entryUnit: EntryUnit;
   notes: string;
@@ -86,21 +95,37 @@ export function makeDraftLineId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function formatRawDecimal(val: number): string {
+  return new Decimal(val)
+    .toDecimalPlaces(3)
+    .toFixed(3)
+    .replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
+}
+
 export function recipeLinesToDraftLines(
   rows: RecipeLineRow[],
   itemById: Map<string, ItemRow>,
+  prepById?: Map<string, RecipeRow>,
 ): DraftIngredientLine[] {
   return rows.map((line) => {
-    const item = itemById.get(line.item_id);
-    const baseUnit: BaseUnit = item?.base_unit ?? 'g';
+    const lineType: RecipeLineType = line.line_type ?? 'ingredient';
+    let entryUnit: EntryUnit = 'g';
+    if (lineType === 'ingredient' && line.item_id) {
+      entryUnit = itemById.get(line.item_id)?.base_unit ?? 'g';
+    } else if (lineType === 'preparation' && line.preparation_recipe_id) {
+      entryUnit = prepById?.get(line.preparation_recipe_id)?.yield_unit ?? 'g';
+    } else if (lineType === 'component_dish') {
+      entryUnit = 'pcs';
+    }
+
     return {
       localId: line.id,
-      item_id: line.item_id,
-      quantity: new Decimal(line.quantity_base)
-        .toDecimalPlaces(3)
-        .toFixed(3)
-        .replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1'),
-      entryUnit: baseUnit,
+      line_type: lineType,
+      item_id: line.item_id ?? '',
+      preparation_recipe_id: line.preparation_recipe_id ?? '',
+      component_menu_item_id: line.component_menu_item_id ?? '',
+      quantity: formatRawDecimal(line.quantity_base),
+      entryUnit,
       notes: line.notes ?? '',
     };
   });
@@ -109,29 +134,93 @@ export function recipeLinesToDraftLines(
 export function validateAndBuildRecipeLines(
   lines: DraftIngredientLine[],
   itemById: Map<string, ItemRow>,
+  prepById?: Map<string, RecipeRow>,
+  componentDishById?: Map<string, MenuItemViewRow>,
+  recipeKind: RecipeKind = 'dish',
 ): { error: string | null; payloadLines: RecipeLineInput[] } {
   const payloadLines: RecipeLineInput[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const item = itemById.get(line.item_id);
-    if (!line.item_id || !item) {
-      return { error: `Select an ingredient for line ${i + 1}.`, payloadLines: [] };
+    const lineType = line.line_type ?? 'ingredient';
+    const notes = line.notes.trim() || null;
+
+    if (lineType === 'ingredient') {
+      const item = itemById.get(line.item_id);
+      if (!line.item_id || !item) {
+        return { error: `Select an ingredient for line ${i + 1}.`, payloadLines: [] };
+      }
+      const baseQty = entryUnitToBaseDecimal(line.quantity, line.entryUnit, item.base_unit);
+      if (!baseQty || baseQty.lte(0)) {
+        return {
+          error: `Enter a quantity above 0 for "${item.name}".`,
+          payloadLines: [],
+        };
+      }
+      payloadLines.push({
+        line_type: 'ingredient',
+        item_id: line.item_id,
+        quantity_base: decimalToPayloadNumber(baseQty, 3),
+        notes,
+      });
+    } else if (lineType === 'preparation') {
+      if (recipeKind === 'combo') {
+        return {
+          error: 'Platters cannot include preparation lines. Remove preparation lines before saving.',
+          payloadLines: [],
+        };
+      }
+      const prep = prepById?.get(line.preparation_recipe_id);
+      if (!line.preparation_recipe_id || !prep) {
+        return { error: `Select a preparation for line ${i + 1}.`, payloadLines: [] };
+      }
+      const yieldUnit: BaseUnit = prep.yield_unit ?? 'g';
+      const baseQty = entryUnitToBaseDecimal(line.quantity, line.entryUnit, yieldUnit);
+      if (!baseQty || baseQty.lte(0)) {
+        return {
+          error: `Enter a quantity above 0 for "${prep.name}".`,
+          payloadLines: [],
+        };
+      }
+      payloadLines.push({
+        line_type: 'preparation',
+        preparation_recipe_id: line.preparation_recipe_id,
+        quantity_base: decimalToPayloadNumber(baseQty, 3),
+        notes,
+      });
+    } else if (lineType === 'component_dish') {
+      if (recipeKind !== 'combo') {
+        return {
+          error: 'Only platters can include component dishes.',
+          payloadLines: [],
+        };
+      }
+      const compDish = componentDishById?.get(line.component_menu_item_id);
+      if (!line.component_menu_item_id || !compDish) {
+        return { error: `Select a dish for line ${i + 1}.`, payloadLines: [] };
+      }
+      const qtyDec = entryUnitToBaseDecimal(line.quantity, 'pcs', 'pcs');
+      if (!qtyDec || qtyDec.lte(0)) {
+        return {
+          error: `Enter portions above 0 for "${compDish.name}".`,
+          payloadLines: [],
+        };
+      }
+      payloadLines.push({
+        line_type: 'component_dish',
+        component_menu_item_id: line.component_menu_item_id,
+        quantity_base: decimalToPayloadNumber(qtyDec, 3),
+        notes,
+      });
     }
-    const baseQty = entryUnitToBaseDecimal(line.quantity, line.entryUnit, item.base_unit);
-    if (!baseQty || baseQty.lte(0)) {
-      return {
-        error: `Enter a quantity above 0 for "${item.name}".`,
-        payloadLines: [],
-      };
-    }
-    payloadLines.push({
-      line_type: 'ingredient',
-      item_id: line.item_id,
-      quantity_base: decimalToPayloadNumber(baseQty, 3),
-      notes: line.notes.trim() || null,
-    });
   }
   return { error: null, payloadLines };
+}
+
+export interface PrepSubLinePreview {
+  name: string;
+  quantity: number;
+  unit: string;
+  notes?: string | null;
 }
 
 interface DishIngredientsEditorProps {
@@ -143,6 +232,11 @@ interface DishIngredientsEditorProps {
   onItemCreated: (newItem: ItemRow) => void;
   editable: boolean;
   compact?: boolean;
+  recipeKind?: RecipeKind;
+  preparations?: RecipeRow[];
+  prepLinesByPrepId?: Map<string, PrepSubLinePreview[]>;
+  componentDishes?: MenuItemViewRow[];
+  currentRecipeId?: string | null;
 }
 
 export const DishIngredientsEditor = forwardRef<
@@ -156,12 +250,31 @@ export const DishIngredientsEditor = forwardRef<
     onItemCreated,
     editable,
     compact = false,
+    recipeKind = 'dish',
+    preparations = [],
+    prepLinesByPrepId,
+    componentDishes = [],
+    currentRecipeId = null,
   },
   ref,
 ) {
   const { organizationId, can } = useAuth();
   const canCreateItems = can('items.edit');
 
+  const [expandedPrepLineIds, setExpandedPrepLineIds] = useState<Set<string>>(() => new Set());
+  const togglePrepLineExpanded = (localId: string) => {
+    setExpandedPrepLineIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(localId)) {
+        next.delete(localId);
+      } else {
+        next.add(localId);
+      }
+      return next;
+    });
+  };
+
+  const [pickerMode, setPickerMode] = useState<RecipeLineType>('ingredient');
   const [pickerTarget, setPickerTarget] = useState<'add' | string | null>(null);
   const [pickerSearch, setPickerSearch] = useState('');
   const [selectedPickerIds, setSelectedPickerIds] = useState<string[]>([]);
@@ -182,12 +295,44 @@ export const DishIngredientsEditor = forwardRef<
     return map;
   }, [items]);
 
+  const prepById = useMemo(() => {
+    const map = new Map<string, RecipeRow>();
+    for (const prep of preparations) {
+      map.set(prep.id, prep);
+    }
+    return map;
+  }, [preparations]);
+
+  const componentDishById = useMemo(() => {
+    const map = new Map<string, MenuItemViewRow>();
+    for (const d of componentDishes) {
+      map.set(d.id, d);
+    }
+    return map;
+  }, [componentDishes]);
+
   const activeItems = useMemo(
     () =>
       items
         .filter((i) => i.active)
         .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
     [items],
+  );
+
+  const availablePreps = useMemo(
+    () =>
+      preparations
+        .filter((p) => p.kind === 'preparation' && p.active && p.id !== currentRecipeId)
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
+    [preparations, currentRecipeId],
+  );
+
+  const availableComponentDishes = useMemo(
+    () =>
+      componentDishes
+        .filter((d) => d.active)
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
+    [componentDishes],
   );
 
   const filteredPickerItems = useMemo(() => {
@@ -200,8 +345,38 @@ export const DishIngredientsEditor = forwardRef<
     );
   }, [activeItems, pickerSearch]);
 
+  const filteredPickerPreps = useMemo(() => {
+    const q = pickerSearch.trim().toLowerCase();
+    if (!q) return availablePreps;
+    return availablePreps.filter((p) => p.name.toLowerCase().includes(q));
+  }, [availablePreps, pickerSearch]);
+
+  const filteredPickerDishes = useMemo(() => {
+    const q = pickerSearch.trim().toLowerCase();
+    if (!q) return availableComponentDishes;
+    return availableComponentDishes.filter(
+      (d) =>
+        d.name.toLowerCase().includes(q) ||
+        (d.portion_label ?? '').toLowerCase().includes(q),
+    );
+  }, [availableComponentDishes, pickerSearch]);
+
   const usedItemIds = useMemo(
-    () => new Set(lines.map((line) => line.item_id)),
+    () => new Set(lines.filter((l) => l.line_type === 'ingredient').map((l) => l.item_id)),
+    [lines],
+  );
+  const usedPrepIds = useMemo(
+    () =>
+      new Set(
+        lines.filter((l) => l.line_type === 'preparation').map((l) => l.preparation_recipe_id),
+      ),
+    [lines],
+  );
+  const usedDishIds = useMemo(
+    () =>
+      new Set(
+        lines.filter((l) => l.line_type === 'component_dish').map((l) => l.component_menu_item_id),
+      ),
     [lines],
   );
 
@@ -227,34 +402,71 @@ export const DishIngredientsEditor = forwardRef<
     });
   };
 
-  const openMultiAddPicker = () => {
+  const openMultiAddPicker = (mode: RecipeLineType) => {
     setQuickAddOpen(false);
+    setPickerMode(mode);
     setPickerSearch('');
     setSelectedPickerIds([]);
     setPickerTarget('add');
   };
 
-  const togglePickerSelection = (itemId: string) => {
+  const togglePickerSelection = (targetId: string) => {
     setSelectedPickerIds((prev) =>
-      prev.includes(itemId) ? prev.filter((id) => id !== itemId) : [...prev, itemId],
+      prev.includes(targetId) ? prev.filter((id) => id !== targetId) : [...prev, targetId],
     );
   };
 
   const confirmMultiAdd = () => {
     if (selectedPickerIds.length === 0) return;
-    onChangeLines((prev) => [
-      ...prev,
-      ...selectedPickerIds.map((itemId) => {
-        const item = itemById.get(itemId);
-        return {
+    if (pickerMode === 'ingredient') {
+      onChangeLines((prev) => [
+        ...prev,
+        ...selectedPickerIds.map((itemId) => {
+          const item = itemById.get(itemId);
+          return {
+            localId: makeDraftLineId(),
+            line_type: 'ingredient' as const,
+            item_id: itemId,
+            preparation_recipe_id: '',
+            component_menu_item_id: '',
+            quantity: '',
+            entryUnit: item?.base_unit ?? 'g',
+            notes: '',
+          };
+        }),
+      ]);
+    } else if (pickerMode === 'preparation') {
+      onChangeLines((prev) => [
+        ...prev,
+        ...selectedPickerIds.map((prepId) => {
+          const prep = prepById.get(prepId);
+          return {
+            localId: makeDraftLineId(),
+            line_type: 'preparation' as const,
+            item_id: '',
+            preparation_recipe_id: prepId,
+            component_menu_item_id: '',
+            quantity: '',
+            entryUnit: prep?.yield_unit ?? 'g',
+            notes: '',
+          };
+        }),
+      ]);
+    } else {
+      onChangeLines((prev) => [
+        ...prev,
+        ...selectedPickerIds.map((dishId) => ({
           localId: makeDraftLineId(),
-          item_id: itemId,
-          quantity: '',
-          entryUnit: item?.base_unit ?? 'g',
+          line_type: 'component_dish' as const,
+          item_id: '',
+          preparation_recipe_id: '',
+          component_menu_item_id: dishId,
+          quantity: '1',
+          entryUnit: 'pcs' as const,
           notes: '',
-        };
-      }),
-    ]);
+        })),
+      ]);
+    }
     setSelectedPickerIds([]);
     setPickerTarget(null);
   };
@@ -487,7 +699,10 @@ export const DishIngredientsEditor = forwardRef<
           : matched.base_unit;
         newDraftLines.push({
           localId: makeDraftLineId(),
+          line_type: 'ingredient',
           item_id: matched.id,
+          preparation_recipe_id: '',
+          component_menu_item_id: '',
           quantity: row.qty.trim(),
           entryUnit: resolvedEntryUnit,
           notes: '',
@@ -539,27 +754,86 @@ export const DishIngredientsEditor = forwardRef<
     await executeQuickCreate(nextIds, true);
   };
 
+  const allowPreparations = recipeKind === 'dish' || recipeKind === 'preparation';
+  const allowComponentDishes = recipeKind === 'combo';
+
+  const emptyHeadline =
+    recipeKind === 'combo'
+      ? 'No items added to this platter yet'
+      : recipeKind === 'preparation'
+        ? 'No ingredients or sub-preparations added yet'
+        : 'No ingredients or preparations added to this dish yet';
+
+  const emptyHint =
+    recipeKind === 'combo'
+      ? 'Add component dishes (portions of existing dishes) and any extra garnish/side ingredients.'
+      : recipeKind === 'preparation'
+        ? 'Measure the ingredients and any sub-preparations that make up one full batch yield.'
+        : 'Add each ingredient or preparation and the exact quantity used for this dish.';
+
   return (
     <div className="space-y-3">
       {lines.length === 0 ? (
         <div className="rounded-xl border border-dashed border-stone-300 bg-stone-50/70 px-4 py-5 text-center space-y-2">
-          <p className="text-sm font-medium text-stone-800">
-            No ingredients added to this dish yet
-          </p>
-          <p className="text-xs text-stone-500">
-            Add each ingredient and the exact quantity used to prepare this meal (e.g., 500 g Chicken, 50 g Tomatoes, 10 ml Oil).
-          </p>
+          <p className="text-sm font-medium text-stone-800">{emptyHeadline}</p>
+          <p className="text-xs text-stone-500">{emptyHint}</p>
         </div>
       ) : (
         <div className="bg-white border border-stone-200 rounded-xl divide-y divide-stone-100">
           {lines.map((line, index) => {
-            const selectedItem = itemById.get(line.item_id);
-            const baseUnit: BaseUnit = selectedItem?.base_unit ?? 'g';
-            const availableUnits = getEntryUnitsForBase(baseUnit);
+            const lineType: RecipeLineType = line.line_type ?? 'ingredient';
+            const selectedItem =
+              lineType === 'ingredient' ? itemById.get(line.item_id) : undefined;
+            const selectedPrep =
+              lineType === 'preparation'
+                ? prepById.get(line.preparation_recipe_id)
+                : undefined;
+            const selectedCompDish =
+              lineType === 'component_dish'
+                ? componentDishById.get(line.component_menu_item_id)
+                : undefined;
+
+            const baseUnit: BaseUnit =
+              lineType === 'ingredient'
+                ? selectedItem?.base_unit ?? 'g'
+                : lineType === 'preparation'
+                  ? selectedPrep?.yield_unit ?? 'g'
+                  : 'pcs';
+
+            const availableUnits: EntryUnit[] =
+              lineType === 'component_dish'
+                ? ['pcs']
+                : lineType === 'preparation'
+                  ? [baseUnit]
+                  : getEntryUnitsForBase(baseUnit);
+
             const convertedBase =
-              selectedItem && (line.entryUnit === 'kg' || line.entryUnit === 'L')
+              lineType === 'ingredient' &&
+              (line.entryUnit === 'kg' || line.entryUnit === 'L')
                 ? entryUnitToBaseDecimal(line.quantity, line.entryUnit, baseUnit)
                 : null;
+
+            const typeLabel =
+              lineType === 'preparation'
+                ? 'Preparation'
+                : lineType === 'component_dish'
+                  ? 'Dish'
+                  : 'Ingredient';
+
+            const selectedDisplay =
+              lineType === 'ingredient'
+                ? selectedItem
+                  ? `${selectedItem.name} (${selectedItem.base_unit})`
+                  : 'Choose ingredient...'
+                : lineType === 'preparation'
+                  ? selectedPrep
+                    ? `${selectedPrep.name} (yield ${selectedPrep.yield_qty ?? ''} ${selectedPrep.yield_unit ?? ''})`
+                    : 'Choose preparation...'
+                  : selectedCompDish
+                    ? `${selectedCompDish.name}${selectedCompDish.portion_label ? ` (${selectedCompDish.portion_label})` : ''}`
+                    : 'Choose dish...';
+
+            const hasSelection = Boolean(selectedItem || selectedPrep || selectedCompDish);
 
             return (
               <div
@@ -567,9 +841,22 @@ export const DishIngredientsEditor = forwardRef<
                 className={compact ? 'p-3 space-y-2.5' : 'p-4 space-y-3'}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-mono text-stone-500">
-                    Ingredient {index + 1}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-mono text-stone-500">
+                      Line {index + 1}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[11px] font-medium border ${
+                        lineType === 'preparation'
+                          ? 'bg-amber-50 text-amber-900 border-amber-200'
+                          : lineType === 'component_dish'
+                            ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                            : 'bg-stone-100 text-stone-700 border-stone-200'
+                      }`}
+                    >
+                      {typeLabel}
+                    </span>
+                  </div>
 
                   {editable && (
                     <div className="flex items-center gap-1">
@@ -579,7 +866,7 @@ export const DishIngredientsEditor = forwardRef<
                             type="button"
                             onClick={() => moveLine(index, 'up')}
                             disabled={index === 0}
-                            aria-label={`Move ingredient ${index + 1} up`}
+                            aria-label={`Move line ${index + 1} up`}
                             className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 hover:text-stone-900 disabled:opacity-30"
                           >
                             <ArrowUp className="w-4 h-4" aria-hidden="true" />
@@ -588,7 +875,7 @@ export const DishIngredientsEditor = forwardRef<
                             type="button"
                             onClick={() => moveLine(index, 'down')}
                             disabled={index === lines.length - 1}
-                            aria-label={`Move ingredient ${index + 1} down`}
+                            aria-label={`Move line ${index + 1} down`}
                             className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 hover:text-stone-900 disabled:opacity-30"
                           >
                             <ArrowDown className="w-4 h-4" aria-hidden="true" />
@@ -598,7 +885,7 @@ export const DishIngredientsEditor = forwardRef<
                       <button
                         type="button"
                         onClick={() => removeLine(line.localId)}
-                        aria-label={`Remove ingredient ${index + 1}`}
+                        aria-label={`Remove line ${index + 1}`}
                         className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-stone-400 hover:text-red-700 hover:bg-red-50 transition-colors"
                       >
                         <Trash2 className="w-4 h-4" aria-hidden="true" />
@@ -610,13 +897,14 @@ export const DishIngredientsEditor = forwardRef<
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
                   <div className="sm:col-span-5">
                     <span className="block text-xs font-medium text-stone-600 mb-1">
-                      Ingredient
+                      {typeLabel}
                     </span>
                     {editable ? (
                       <button
                         type="button"
                         onClick={() => {
                           setQuickAddOpen(false);
+                          setPickerMode(lineType);
                           setPickerSearch('');
                           setSelectedPickerIds([]);
                           setPickerTarget(line.localId);
@@ -625,18 +913,19 @@ export const DishIngredientsEditor = forwardRef<
                       >
                         <span
                           className={`truncate ${
-                            selectedItem ? 'text-stone-900 font-medium' : 'text-stone-400'
+                            hasSelection ? 'text-stone-900 font-medium' : 'text-stone-400'
                           }`}
                         >
-                          {selectedItem
-                            ? `${selectedItem.name} (${selectedItem.base_unit})`
-                            : 'Choose ingredient...'}
+                          {selectedDisplay}
                         </span>
                         <Search className="w-4 h-4 text-stone-400 shrink-0" aria-hidden="true" />
                       </button>
                     ) : (
                       <div className="min-h-[44px] flex items-center text-sm font-medium text-stone-900">
-                        {selectedItem?.name ?? 'Unknown ingredient'}
+                        {selectedItem?.name ??
+                          selectedPrep?.name ??
+                          selectedCompDish?.name ??
+                          `Unknown ${typeLabel.toLowerCase()}`}
                       </div>
                     )}
                   </div>
@@ -646,7 +935,7 @@ export const DishIngredientsEditor = forwardRef<
                       htmlFor={`line-qty-${line.localId}`}
                       className="block text-xs font-medium text-stone-600 mb-1"
                     >
-                      Quantity used
+                      {lineType === 'component_dish' ? 'Portions' : 'Quantity used'}
                     </label>
                     {editable ? (
                       <div>
@@ -659,12 +948,18 @@ export const DishIngredientsEditor = forwardRef<
                             onChange={(e) =>
                               updateLine(line.localId, { quantity: e.target.value })
                             }
-                            placeholder={line.entryUnit === 'kg' ? '0.5' : '0'}
+                            placeholder={
+                              lineType === 'component_dish'
+                                ? '1'
+                                : line.entryUnit === 'kg'
+                                  ? '0.5'
+                                  : '0'
+                            }
                             className="w-full min-h-[44px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
                           />
                           {availableUnits.length > 1 ? (
                             <select
-                              aria-label={`Unit for ${selectedItem?.name ?? 'ingredient'}`}
+                              aria-label={`Unit for line ${index + 1}`}
                               value={line.entryUnit}
                               onChange={(e) =>
                                 updateLine(line.localId, {
@@ -681,7 +976,7 @@ export const DishIngredientsEditor = forwardRef<
                             </select>
                           ) : (
                             <span className="min-h-[44px] px-3 py-2 text-sm font-mono font-medium bg-stone-50 border border-stone-200 rounded-lg text-stone-700 inline-flex items-center shrink-0">
-                              {baseUnit}
+                              {lineType === 'component_dish' ? 'portions' : baseUnit}
                             </span>
                           )}
                         </div>
@@ -693,7 +988,10 @@ export const DishIngredientsEditor = forwardRef<
                       </div>
                     ) : (
                       <div className="min-h-[44px] flex items-center text-sm font-mono tabular-nums text-stone-900">
-                        {formatQuantityWithUnit(line.quantity, baseUnit)}
+                        {formatQuantityWithUnit(
+                          line.quantity,
+                          lineType === 'component_dish' ? 'portions' : baseUnit,
+                        )}
                       </div>
                     )}
                   </div>
@@ -723,23 +1021,104 @@ export const DishIngredientsEditor = forwardRef<
                     )}
                   </div>
                 </div>
+
+                {lineType === 'preparation' && selectedPrep && (() => {
+                  const subLines = prepLinesByPrepId?.get(selectedPrep.id) ?? [];
+                  const isExpanded = expandedPrepLineIds.has(line.localId);
+                  return (
+                    <div className="pt-1.5 border-t border-stone-100">
+                      <button
+                        type="button"
+                        onClick={() => togglePrepLineExpanded(line.localId)}
+                        aria-expanded={isExpanded}
+                        className="text-xs font-medium text-stone-600 hover:text-stone-900 inline-flex items-center gap-1 py-1"
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-stone-500" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-stone-500" aria-hidden="true" />
+                        )}
+                        <span>
+                          Preparation ingredients ({subLines.length})
+                          {selectedPrep.yield_qty && selectedPrep.yield_unit
+                            ? ` · batch makes ${formatQuantityWithUnit(selectedPrep.yield_qty, selectedPrep.yield_unit)}`
+                            : ''}
+                        </span>
+                      </button>
+
+                      {isExpanded && (
+                        <div className="mt-1.5 rounded-lg bg-stone-50 border border-stone-200/80 px-3 py-2 text-xs">
+                          {subLines.length === 0 ? (
+                            <p className="text-stone-500">
+                              No saved recipe lines for this preparation yet.
+                            </p>
+                          ) : (
+                            <ul className="divide-y divide-stone-200/60">
+                              {subLines.map((sub, subIdx) => (
+                                <li
+                                  key={`${sub.name}-${subIdx}`}
+                                  className="py-1 flex items-baseline justify-between gap-2"
+                                >
+                                  <span className="text-stone-800 font-medium truncate">
+                                    {sub.name}
+                                    {sub.notes ? (
+                                      <span className="text-stone-500 font-normal">
+                                        {' '}
+                                        ({sub.notes})
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                  <span className="font-mono tabular-nums text-stone-700 shrink-0">
+                                    {formatQuantityWithUnit(sub.quantity, sub.unit)}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             );
           })}
         </div>
       )}
 
-      {/* Action Buttons: Add Existing Ingredient(s) or Quick-Create New Ingredient */}
+      {/* Action Buttons: Add Ingredient / Preparation / Component Dish / Quick-Create */}
       {editable && (
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={openMultiAddPicker}
+            onClick={() => openMultiAddPicker('ingredient')}
             className="min-h-[44px] px-3.5 py-2 rounded-lg border border-stone-300 bg-white text-stone-800 text-xs sm:text-sm font-medium hover:bg-stone-50 inline-flex items-center gap-1.5"
           >
             <Plus className="w-4 h-4" aria-hidden="true" />
-            <span>{lines.length > 0 ? 'Add more ingredients' : 'Pick ingredients'}</span>
+            <span>Add ingredient</span>
           </button>
+
+          {allowPreparations && (
+            <button
+              type="button"
+              onClick={() => openMultiAddPicker('preparation')}
+              className="min-h-[44px] px-3.5 py-2 rounded-lg border border-amber-300 bg-amber-50/70 text-amber-950 text-xs sm:text-sm font-medium hover:bg-amber-50 inline-flex items-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              <span>Add preparation</span>
+            </button>
+          )}
+
+          {allowComponentDishes && (
+            <button
+              type="button"
+              onClick={() => openMultiAddPicker('component_dish')}
+              className="min-h-[44px] px-3.5 py-2 rounded-lg border border-emerald-700/40 bg-emerald-50/70 text-emerald-950 text-xs sm:text-sm font-medium hover:bg-emerald-50 inline-flex items-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              <span>Add dish to platter</span>
+            </button>
+          )}
 
           {canCreateItems && (
             <button
@@ -758,18 +1137,28 @@ export const DishIngredientsEditor = forwardRef<
         </div>
       )}
 
-      {/* Inline Searchable Multi-Select Ingredient Picker */}
+      {/* Inline Searchable Multi-Select Picker (Ingredient / Preparation / Component Dish) */}
       {editable && pickerTarget !== null && (
         <div className="border border-stone-300 bg-stone-50 rounded-xl p-3.5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div>
               <h4 className="text-sm font-semibold text-stone-900">
-                {pickerTarget === 'add' ? 'Select ingredients for this dish' : 'Change ingredient'}
+                {pickerMode === 'preparation'
+                  ? pickerTarget === 'add'
+                    ? 'Select preparations'
+                    : 'Change preparation'
+                  : pickerMode === 'component_dish'
+                    ? pickerTarget === 'add'
+                      ? 'Select dishes for this platter'
+                      : 'Change component dish'
+                    : pickerTarget === 'add'
+                      ? 'Select ingredients'
+                      : 'Change ingredient'}
               </h4>
               <p className="text-xs text-stone-500">
                 {pickerTarget === 'add'
-                  ? 'Tick one or more ingredients, then tap Add selected.'
-                  : 'Tap an ingredient to replace this line.'}
+                  ? 'Tick one or more items, then tap Add selected.'
+                  : 'Tap an item to replace this line.'}
               </p>
             </div>
             <button
@@ -778,7 +1167,7 @@ export const DishIngredientsEditor = forwardRef<
                 setSelectedPickerIds([]);
                 setPickerTarget(null);
               }}
-              aria-label="Close ingredient picker"
+              aria-label="Close picker"
               className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-stone-500 hover:bg-stone-200/70"
             >
               <X className="w-4 h-4" aria-hidden="true" />
@@ -794,91 +1183,258 @@ export const DishIngredientsEditor = forwardRef<
               type="search"
               value={pickerSearch}
               onChange={(e) => setPickerSearch(e.target.value)}
-              placeholder="Search ingredients..."
+              placeholder={
+                pickerMode === 'preparation'
+                  ? 'Search preparations...'
+                  : pickerMode === 'component_dish'
+                    ? 'Search dishes...'
+                    : 'Search ingredients...'
+              }
               className="w-full min-h-[44px] pl-10 pr-3.5 py-2 text-sm bg-white border border-stone-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
             />
           </div>
 
-          {filteredPickerItems.length === 0 ? (
-            <div className="py-5 text-center space-y-2 bg-white border border-stone-200 rounded-lg px-3">
-              <p className="text-sm text-stone-600">
-                {activeItems.length === 0
-                  ? 'No ingredients saved yet.'
-                  : `No ingredients match "${pickerSearch}".`}
-              </p>
-              {canCreateItems && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuickRows([makeQuickRow(pickerSearch.trim())]);
-                    setPickerTarget(null);
-                    setQuickAddOpen(true);
-                  }}
-                  className="min-h-[40px] px-3 py-1.5 rounded-lg bg-emerald-800 text-white text-xs font-medium hover:bg-emerald-900 inline-flex items-center gap-1.5"
-                >
-                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>
-                    Create {pickerSearch.trim() ? `"${pickerSearch.trim()}"` : 'new ingredients'}
-                  </span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="bg-white border border-stone-200 rounded-lg divide-y divide-stone-100 max-h-56 overflow-y-auto">
-              {filteredPickerItems.map((item) => {
-                const isMulti = pickerTarget === 'add';
-                const isSelected = isMulti && selectedPickerIds.includes(item.id);
-                const alreadyInDish = usedItemIds.has(item.id);
-
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      if (isMulti) {
-                        togglePickerSelection(item.id);
-                      } else if (pickerTarget) {
-                        updateLine(pickerTarget, {
-                          item_id: item.id,
-                          entryUnit: item.base_unit,
-                        });
+          {pickerMode === 'ingredient' && (
+            <>
+              {filteredPickerItems.length === 0 ? (
+                <div className="py-5 text-center space-y-2 bg-white border border-stone-200 rounded-lg px-3">
+                  <p className="text-sm text-stone-600">
+                    {activeItems.length === 0
+                      ? 'No ingredients saved yet.'
+                      : `No ingredients match "${pickerSearch}".`}
+                  </p>
+                  {canCreateItems && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickRows([makeQuickRow(pickerSearch.trim())]);
                         setPickerTarget(null);
-                      }
-                    }}
-                    className={`w-full min-h-[44px] px-3 py-2 text-left flex items-center justify-between gap-3 transition-colors ${
-                      isSelected ? 'bg-emerald-50/80 hover:bg-emerald-50' : 'hover:bg-stone-50'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      {isMulti && (
-                        <span
-                          className={`w-5 h-5 rounded border inline-flex items-center justify-center shrink-0 transition-colors ${
-                            isSelected
-                              ? 'bg-emerald-800 border-emerald-800 text-white'
-                              : 'bg-white border-stone-300'
-                          }`}
-                          aria-hidden="true"
-                        >
-                          {isSelected && <Check className="w-3.5 h-3.5" />}
+                        setQuickAddOpen(true);
+                      }}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-emerald-800 text-white text-xs font-medium hover:bg-emerald-900 inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>
+                        Create {pickerSearch.trim() ? `"${pickerSearch.trim()}"` : 'new ingredients'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="bg-white border border-stone-200 rounded-lg divide-y divide-stone-100 max-h-56 overflow-y-auto">
+                  {filteredPickerItems.map((item) => {
+                    const isMulti = pickerTarget === 'add';
+                    const isSelected = isMulti && selectedPickerIds.includes(item.id);
+                    const alreadyInDish = usedItemIds.has(item.id);
+
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          if (isMulti) {
+                            togglePickerSelection(item.id);
+                          } else if (pickerTarget) {
+                            updateLine(pickerTarget, {
+                              line_type: 'ingredient',
+                              item_id: item.id,
+                              preparation_recipe_id: '',
+                              component_menu_item_id: '',
+                              entryUnit: item.base_unit,
+                            });
+                            setPickerTarget(null);
+                          }
+                        }}
+                        className={`w-full min-h-[44px] px-3 py-2 text-left flex items-center justify-between gap-3 transition-colors ${
+                          isSelected ? 'bg-emerald-50/80 hover:bg-emerald-50' : 'hover:bg-stone-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {isMulti && (
+                            <span
+                              className={`w-5 h-5 rounded border inline-flex items-center justify-center shrink-0 transition-colors ${
+                                isSelected
+                                  ? 'bg-emerald-800 border-emerald-800 text-white'
+                                  : 'bg-white border-stone-300'
+                              }`}
+                              aria-hidden="true"
+                            >
+                              {isSelected && <Check className="w-3.5 h-3.5" />}
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-stone-900 truncate">
+                              {item.name}
+                            </div>
+                            <div className="text-xs text-stone-500">
+                              {item.category}
+                              {alreadyInDish ? ' · Already added' : ''}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-xs font-mono font-medium text-stone-600 shrink-0">
+                          {item.base_unit}
                         </span>
-                      )}
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium text-stone-900 truncate">
-                          {item.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+
+          {pickerMode === 'preparation' && (
+            <>
+              {filteredPickerPreps.length === 0 ? (
+                <div className="py-5 text-center space-y-1.5 bg-white border border-stone-200 rounded-lg px-3">
+                  <p className="text-sm text-stone-600">
+                    {availablePreps.length === 0
+                      ? 'No preparations created yet.'
+                      : `No preparations match "${pickerSearch}".`}
+                  </p>
+                  {availablePreps.length === 0 && (
+                    <p className="text-xs text-stone-500">
+                      Create preparations under Menu → Preparations.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="bg-white border border-stone-200 rounded-lg divide-y divide-stone-100 max-h-56 overflow-y-auto">
+                  {filteredPickerPreps.map((prep) => {
+                    const isMulti = pickerTarget === 'add';
+                    const isSelected = isMulti && selectedPickerIds.includes(prep.id);
+                    const alreadyUsed = usedPrepIds.has(prep.id);
+
+                    return (
+                      <button
+                        key={prep.id}
+                        type="button"
+                        onClick={() => {
+                          if (isMulti) {
+                            togglePickerSelection(prep.id);
+                          } else if (pickerTarget) {
+                            updateLine(pickerTarget, {
+                              line_type: 'preparation',
+                              item_id: '',
+                              preparation_recipe_id: prep.id,
+                              component_menu_item_id: '',
+                              entryUnit: prep.yield_unit ?? 'g',
+                            });
+                            setPickerTarget(null);
+                          }
+                        }}
+                        className={`w-full min-h-[44px] px-3 py-2 text-left flex items-center justify-between gap-3 transition-colors ${
+                          isSelected ? 'bg-emerald-50/80 hover:bg-emerald-50' : 'hover:bg-stone-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {isMulti && (
+                            <span
+                              className={`w-5 h-5 rounded border inline-flex items-center justify-center shrink-0 transition-colors ${
+                                isSelected
+                                  ? 'bg-emerald-800 border-emerald-800 text-white'
+                                  : 'bg-white border-stone-300'
+                              }`}
+                              aria-hidden="true"
+                            >
+                              {isSelected && <Check className="w-3.5 h-3.5" />}
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-stone-900 truncate">
+                              {prep.name}
+                            </div>
+                            <div className="text-xs text-stone-500">
+                              Batch yield: {formatQuantityWithUnit(prep.yield_qty, prep.yield_unit ?? 'g')}
+                              {alreadyUsed ? ' · Already added' : ''}
+                            </div>
+                          </div>
                         </div>
-                        <div className="text-xs text-stone-500">
-                          {item.category}
-                          {alreadyInDish ? ' · Already added' : ''}
+                        <span className="text-xs font-mono font-medium text-stone-600 shrink-0">
+                          {prep.yield_unit ?? 'g'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+
+          {pickerMode === 'component_dish' && (
+            <>
+              {filteredPickerDishes.length === 0 ? (
+                <div className="py-5 text-center space-y-1.5 bg-white border border-stone-200 rounded-lg px-3">
+                  <p className="text-sm text-stone-600">
+                    {availableComponentDishes.length === 0
+                      ? 'No normal dishes with dish recipes available yet.'
+                      : `No dishes match "${pickerSearch}".`}
+                  </p>
+                  <p className="text-xs text-stone-500">
+                    Platters can only include active normal dishes that have a dish recipe (not other platters).
+                  </p>
+                </div>
+              ) : (
+                <div className="bg-white border border-stone-200 rounded-lg divide-y divide-stone-100 max-h-56 overflow-y-auto">
+                  {filteredPickerDishes.map((comp) => {
+                    const isMulti = pickerTarget === 'add';
+                    const isSelected = isMulti && selectedPickerIds.includes(comp.id);
+                    const alreadyUsed = usedDishIds.has(comp.id);
+
+                    return (
+                      <button
+                        key={comp.id}
+                        type="button"
+                        onClick={() => {
+                          if (isMulti) {
+                            togglePickerSelection(comp.id);
+                          } else if (pickerTarget) {
+                            updateLine(pickerTarget, {
+                              line_type: 'component_dish',
+                              item_id: '',
+                              preparation_recipe_id: '',
+                              component_menu_item_id: comp.id,
+                              entryUnit: 'pcs',
+                            });
+                            setPickerTarget(null);
+                          }
+                        }}
+                        className={`w-full min-h-[44px] px-3 py-2 text-left flex items-center justify-between gap-3 transition-colors ${
+                          isSelected ? 'bg-emerald-50/80 hover:bg-emerald-50' : 'hover:bg-stone-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {isMulti && (
+                            <span
+                              className={`w-5 h-5 rounded border inline-flex items-center justify-center shrink-0 transition-colors ${
+                                isSelected
+                                  ? 'bg-emerald-800 border-emerald-800 text-white'
+                                  : 'bg-white border-stone-300'
+                              }`}
+                              aria-hidden="true"
+                            >
+                              {isSelected && <Check className="w-3.5 h-3.5" />}
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-stone-900 truncate">
+                              {comp.name}
+                            </div>
+                            <div className="text-xs text-stone-500">
+                              {comp.portion_label || 'Standard portion'}
+                              {alreadyUsed ? ' · Already added' : ''}
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    </div>
-                    <span className="text-xs font-mono font-medium text-stone-600 shrink-0">
-                      {item.base_unit}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                        <span className="text-xs font-mono font-medium text-stone-600 shrink-0">
+                          portions
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           )}
 
           {pickerTarget === 'add' && (
@@ -900,8 +1456,8 @@ export const DishIngredientsEditor = forwardRef<
                 className="min-h-[40px] px-4 py-1.5 text-xs font-semibold rounded-lg bg-emerald-800 text-white hover:bg-emerald-900 disabled:opacity-50"
               >
                 {selectedPickerIds.length === 0
-                  ? 'Select ingredients'
-                  : `Add ${selectedPickerIds.length} ${selectedPickerIds.length === 1 ? 'ingredient' : 'ingredients'}`}
+                  ? 'Select items'
+                  : `Add ${selectedPickerIds.length} ${selectedPickerIds.length === 1 ? 'line' : 'lines'}`}
               </button>
             </div>
           )}

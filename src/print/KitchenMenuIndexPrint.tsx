@@ -1,4 +1,9 @@
-import { formatMoney, formatQuantityWithUnit, formatTimestamp } from '../lib/format';
+import {
+  formatMoney,
+  formatQuantityNumber,
+  formatQuantityWithUnit,
+  formatTimestamp,
+} from '../lib/format';
 import type {
   ItemRow,
   MenuCategoryRow,
@@ -23,6 +28,8 @@ export interface KitchenMenuIndexPrintProps {
   draftOrPendingVersionByRecipeId: Map<string, RecipeVersionRow>;
   linesByVersionId: Map<string, RecipeLineRow[]>;
   itemById: Map<string, ItemRow>;
+  prepById: Map<string, RecipeRow>;
+  dishById: Map<string, MenuItemViewRow>;
 }
 
 export function KitchenMenuIndexPrint({
@@ -40,20 +47,26 @@ export function KitchenMenuIndexPrint({
   draftOrPendingVersionByRecipeId,
   linesByVersionId,
   itemById,
+  prepById,
+  dishById,
 }: KitchenMenuIndexPrintProps) {
   const recipeByMenuId = new Map<string, RecipeRow>();
   for (const r of recipes) {
-    recipeByMenuId.set(r.menu_item_id, r);
+    if (r.menu_item_id && (r.kind === 'dish' || r.kind === 'combo')) {
+      recipeByMenuId.set(r.menu_item_id, r);
+    }
   }
 
-  const getDishPrintRecipe = (dishId: string): {
+  const resolvePrintableVersion = (
+    recipe: RecipeRow | undefined,
+  ): {
+    recipe: RecipeRow | undefined;
     lines: RecipeLineRow[];
     isDraft: boolean;
     hasVersion: boolean;
   } => {
-    const recipe = recipeByMenuId.get(dishId);
     if (!recipe) {
-      return { lines: [], isDraft: false, hasVersion: false };
+      return { recipe: undefined, lines: [], isDraft: false, hasVersion: false };
     }
 
     const approvedVer = approvedVersionByRecipeId.get(recipe.id);
@@ -65,6 +78,7 @@ export function KitchenMenuIndexPrint({
       (!approvedVer || draftOrPendingVer.version_no > approvedVer.version_no)
     ) {
       return {
+        recipe,
         lines: linesByVersionId.get(draftOrPendingVer.id) ?? [],
         isDraft: true,
         hasVersion: true,
@@ -73,14 +87,18 @@ export function KitchenMenuIndexPrint({
 
     if (approvedVer) {
       return {
+        recipe,
         lines: linesByVersionId.get(approvedVer.id) ?? [],
         isDraft: false,
         hasVersion: true,
       };
     }
 
-    return { lines: [], isDraft: false, hasVersion: false };
+    return { recipe, lines: [], isDraft: false, hasVersion: false };
   };
+
+  const getDishPrintRecipe = (dishId: string) =>
+    resolvePrintableVersion(recipeByMenuId.get(dishId));
 
   const orderedCategories: Array<{ id: string | null; name: string }> = [
     ...categories
@@ -108,6 +126,91 @@ export function KitchenMenuIndexPrint({
     (cat) => (dishesByCatId.get(cat.id) ?? []).length > 0,
   );
 
+  const visiblePreparations = recipes
+    .filter((r) => r.kind === 'preparation' && r.active)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((prep) => ({
+      prep,
+      ...resolvePrintableVersion(prep),
+    }))
+    .filter((entry) => entry.hasVersion && entry.lines.length > 0);
+
+  const renderLinesTable = (lines: RecipeLineRow[]) => (
+    <table className="w-full mt-2 text-xs border border-black">
+      <thead>
+        <tr className="border-b border-black bg-stone-100">
+          <th className="py-1 px-2 text-left font-semibold border-r border-black">
+            Item
+          </th>
+          <th className="py-1 px-2 text-right font-semibold border-r border-black w-28">
+            Quantity
+          </th>
+          <th className="py-1 px-2 text-left font-semibold">
+            Note
+          </th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-stone-300">
+        {lines.map((line) => {
+          if (line.line_type === 'preparation') {
+            const prep = line.preparation_recipe_id
+              ? prepById.get(line.preparation_recipe_id)
+              : undefined;
+            const unit = prep?.yield_unit ?? 'g';
+            const prepText = `${prep?.name ?? 'Unknown preparation'} — ${formatQuantityWithUnit(line.quantity_base, unit)}`;
+
+            return (
+              <tr key={line.id}>
+                <td
+                  colSpan={2}
+                  className="py-1 px-2 text-black font-medium border-r border-stone-300"
+                >
+                  {prepText}
+                </td>
+                <td className="py-1 px-2 text-black">{line.notes || ''}</td>
+              </tr>
+            );
+          }
+
+          if (line.line_type === 'component_dish') {
+            const compDish = line.component_menu_item_id
+              ? dishById.get(line.component_menu_item_id)
+              : undefined;
+            const componentText = `${formatQuantityNumber(line.quantity_base)} × ${compDish?.name ?? 'Unknown dish'}`;
+
+            return (
+              <tr key={line.id}>
+                <td
+                  colSpan={2}
+                  className="py-1 px-2 text-black font-medium border-r border-stone-300"
+                >
+                  {componentText}
+                </td>
+                <td className="py-1 px-2 text-black">{line.notes || ''}</td>
+              </tr>
+            );
+          }
+
+          const item = line.item_id ? itemById.get(line.item_id) : undefined;
+          const label = item?.name ?? 'Unknown ingredient';
+          const unit = item?.base_unit ?? 'g';
+
+          return (
+            <tr key={line.id}>
+              <td className="py-1 px-2 text-black border-r border-stone-300">
+                {label}
+              </td>
+              <td className="py-1 px-2 text-right font-mono tabular-nums text-black border-r border-stone-300">
+                {formatQuantityWithUnit(line.quantity_base, unit)}
+              </td>
+              <td className="py-1 px-2 text-black">{line.notes || ''}</td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+
   return (
     <div className="print-document bg-white border border-stone-300 rounded-md p-6 sm:p-10 text-black shadow-xs max-w-[210mm] mx-auto">
       <div className="border-b-2 border-black pb-3 mb-6 flex flex-col sm:flex-row sm:items-end justify-between gap-2">
@@ -124,9 +227,9 @@ export function KitchenMenuIndexPrint({
         </div>
       </div>
 
-      {visibleCategoryBlocks.length === 0 ? (
+      {visibleCategoryBlocks.length === 0 && visiblePreparations.length === 0 ? (
         <p className="text-sm text-black py-6">
-          No dishes match the selected print options.
+          No dishes or preparations match the selected print options.
         </p>
       ) : (
         <div className="space-y-6">
@@ -148,7 +251,7 @@ export function KitchenMenuIndexPrint({
 
                 <div className="divide-y divide-stone-400">
                   {catDishes.map((dish) => {
-                    const { lines, isDraft, hasVersion } = getDishPrintRecipe(dish.id);
+                    const { recipe, lines, isDraft, hasVersion } = getDishPrintRecipe(dish.id);
 
                     return (
                       <div key={dish.id} className="print-dish-block py-3">
@@ -157,6 +260,11 @@ export function KitchenMenuIndexPrint({
                             <span className="font-bold text-sm text-black">
                               {dish.name}
                             </span>
+                            {recipe?.kind === 'combo' && (
+                              <span className="inline-block px-1.5 py-0.5 text-[10px] font-mono font-bold uppercase tracking-wider border border-black text-black">
+                                PLATTER
+                              </span>
+                            )}
                             {isDraft && (
                               <span className="inline-block px-1.5 py-0.5 text-[10px] font-mono font-bold uppercase tracking-wider border border-black text-black">
                                 DRAFT
@@ -188,40 +296,7 @@ export function KitchenMenuIndexPrint({
                         )}
 
                         {hasVersion && lines.length > 0 ? (
-                          <table className="w-full mt-2 text-xs border border-black">
-                            <thead>
-                              <tr className="border-b border-black bg-stone-100">
-                                <th className="py-1 px-2 text-left font-semibold border-r border-black">
-                                  Ingredient
-                                </th>
-                                <th className="py-1 px-2 text-right font-semibold border-r border-black w-28">
-                                  Quantity
-                                </th>
-                                <th className="py-1 px-2 text-left font-semibold">
-                                  Note
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-stone-300">
-                              {lines.map((line) => {
-                                const item = itemById.get(line.item_id);
-                                const unit = item?.base_unit ?? 'g';
-                                return (
-                                  <tr key={line.id}>
-                                    <td className="py-1 px-2 text-black border-r border-stone-300">
-                                      {item?.name ?? 'Unknown ingredient'}
-                                    </td>
-                                    <td className="py-1 px-2 text-right font-mono tabular-nums text-black border-r border-stone-300">
-                                      {formatQuantityWithUnit(line.quantity_base, unit)}
-                                    </td>
-                                    <td className="py-1 px-2 text-black">
-                                      {line.notes || ''}
-                                    </td>
-                                  </tr>
-                                );
-                              })}
-                            </tbody>
-                          </table>
+                          renderLinesTable(lines)
                         ) : (
                           <p className="text-xs text-black mt-1 italic">
                             Recipe awaiting approval
@@ -234,6 +309,45 @@ export function KitchenMenuIndexPrint({
               </section>
             );
           })}
+
+          {visiblePreparations.length > 0 && (
+            <section
+              className="print-category-section space-y-3 pt-2"
+              style={
+                visibleCategoryBlocks.length > 0
+                  ? { breakBefore: 'page', pageBreakBefore: 'always' }
+                  : undefined
+              }
+            >
+              <h3 className="text-sm font-bold uppercase tracking-wide text-black border-b border-black pb-1">
+                Preparations
+              </h3>
+
+              <div className="divide-y divide-stone-400">
+                {visiblePreparations.map(({ prep, lines, isDraft }) => (
+                  <div key={prep.id} className="print-dish-block py-3">
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                      <span className="font-bold text-sm text-black">
+                        {prep.name}
+                      </span>
+                      {isDraft && (
+                        <span className="inline-block px-1.5 py-0.5 text-[10px] font-mono font-bold uppercase tracking-wider border border-black text-black">
+                          DRAFT
+                        </span>
+                      )}
+                      {prep.yield_qty !== null && prep.yield_qty !== undefined && prep.yield_unit && (
+                        <span className="text-xs font-mono text-black">
+                          (makes {formatQuantityWithUnit(prep.yield_qty, prep.yield_unit)})
+                        </span>
+                      )}
+                    </div>
+
+                    {renderLinesTable(lines)}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       )}
     </div>

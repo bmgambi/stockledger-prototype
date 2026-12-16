@@ -11,6 +11,7 @@ import { ApprovalsPage } from './pages/ApprovalsPage';
 import { ChecklistPage } from './pages/ChecklistPage';
 import { CostsPage } from './pages/CostsPage';
 import { ExportsPage } from './pages/ExportsPage';
+import { ImportPage } from './pages/ImportPage';
 import { IngredientsPage } from './pages/IngredientsPage';
 import { LoginPage } from './pages/LoginPage';
 import { MenuPage } from './pages/MenuPage';
@@ -73,7 +74,19 @@ function AuthenticatedRoutes() {
           }
         />
         <Route
+          path="/preparations"
+          element={<Navigate to="/menu?tab=preparations" replace />}
+        />
+        <Route
           path="/recipes/dish/:menuItemId"
+          element={
+            <PermissionGate allowed={can('recipes.view')}>
+              <RecipeEditorPage />
+            </PermissionGate>
+          }
+        />
+        <Route
+          path="/recipes/prep/:recipeId"
           element={
             <PermissionGate allowed={can('recipes.view')}>
               <RecipeEditorPage />
@@ -102,6 +115,12 @@ function AuthenticatedRoutes() {
             <PermissionGate allowed={can('export.kitchen')}>
               <ExportsPage />
             </PermissionGate>
+          }
+        />
+        <Route
+          path="/import"
+          element={
+            can('import.run') ? <ImportPage /> : <Navigate to={defaultRoute} replace />
           }
         />
         <Route

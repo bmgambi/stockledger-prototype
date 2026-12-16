@@ -17,14 +17,21 @@ import {
 import { formatQuantityWithUnit, formatTimestamp } from '../lib/format';
 import { notifyApprovalsUpdated } from '../lib/recipeStatus';
 import { getSupabaseClient } from '../lib/supabase';
-import type { BaseUnit, RecipeLineRow } from '../lib/types';
+import type {
+  BaseUnit,
+  RecipeKind,
+  RecipeLineRow,
+  RecipeLineType,
+} from '../lib/types';
 
 interface PendingRecipeJoin {
   id: string;
   organization_id: string;
-  kind: string;
-  menu_item_id: string;
+  kind: RecipeKind;
+  menu_item_id: string | null;
   name: string;
+  yield_qty: number | null;
+  yield_unit: BaseUnit | null;
 }
 
 interface PendingVersionQueryRow {
@@ -37,23 +44,27 @@ interface PendingVersionQueryRow {
   recipes: PendingRecipeJoin | PendingRecipeJoin[] | null;
 }
 
-interface PendingIngredientDisplay {
+interface PendingLineDisplay {
   id: string;
+  lineType: RecipeLineType;
   name: string;
   quantityBase: number;
-  baseUnit: BaseUnit | string;
+  unit: string;
   notes: string | null;
 }
 
 interface PendingApprovalItem {
   versionId: string;
   recipeId: string;
-  menuItemId: string;
+  kind: RecipeKind;
+  menuItemId: string | null;
   dishName: string;
+  yieldQty: number | null;
+  yieldUnit: BaseUnit | null;
   versionNo: number;
   submittedAt: string | null;
   createdAt: string;
-  lines: PendingIngredientDisplay[];
+  lines: PendingLineDisplay[];
 }
 
 export function ApprovalsPage() {
@@ -95,7 +106,7 @@ export function ApprovalsPage() {
       const { data: versionData, error: verErr } = await supabase
         .from('recipe_versions')
         .select(
-          'id, recipe_id, version_no, status, submitted_at, created_at, recipes!inner(id, organization_id, kind, menu_item_id, name)',
+          'id, recipe_id, version_no, status, submitted_at, created_at, recipes!inner(id, organization_id, kind, menu_item_id, name, yield_qty, yield_unit)',
         )
         .eq('status', 'pending_approval')
         .eq('recipes.organization_id', organizationId)
@@ -114,15 +125,26 @@ export function ApprovalsPage() {
       }
 
       const versionIds = versionRows.map((v) => v.id);
-      const [linesRes, itemsRes] = await Promise.all([
+      const [linesRes, itemsRes, prepsRes, dishesRes] = await Promise.all([
         supabase
           .from('recipe_lines')
-          .select('id, recipe_version_id, line_no, line_type, item_id, quantity_base, notes')
+          .select(
+            'id, recipe_version_id, line_no, line_type, item_id, preparation_recipe_id, component_menu_item_id, quantity_base, notes',
+          )
           .in('recipe_version_id', versionIds)
           .order('line_no', { ascending: true }),
         supabase
           .from('items')
           .select('id, name, base_unit')
+          .eq('organization_id', organizationId),
+        supabase
+          .from('recipes')
+          .select('id, name, yield_unit')
+          .eq('organization_id', organizationId)
+          .eq('kind', 'preparation'),
+        supabase
+          .from('menu_items')
+          .select('id, name')
           .eq('organization_id', organizationId),
       ]);
 
@@ -132,6 +154,14 @@ export function ApprovalsPage() {
       }
       if (itemsRes.error) {
         setLoadError(toFriendlyError(itemsRes.error, 'Could not load ingredients.'));
+        return;
+      }
+      if (prepsRes.error) {
+        setLoadError(toFriendlyError(prepsRes.error, 'Could not load preparations.'));
+        return;
+      }
+      if (dishesRes.error) {
+        setLoadError(toFriendlyError(dishesRes.error, 'Could not load menu dishes.'));
         return;
       }
 
@@ -144,15 +174,50 @@ export function ApprovalsPage() {
         itemById.set(item.id, item);
       }
 
-      const linesByVersionId = new Map<string, PendingIngredientDisplay[]>();
+      const prepById = new Map<string, { name: string; yield_unit: string | null }>();
+      for (const prep of (prepsRes.data ?? []) as Array<{
+        id: string;
+        name: string;
+        yield_unit: string | null;
+      }>) {
+        prepById.set(prep.id, prep);
+      }
+
+      const dishById = new Map<string, { name: string }>();
+      for (const d of (dishesRes.data ?? []) as Array<{ id: string; name: string }>) {
+        dishById.set(d.id, d);
+      }
+
+      const linesByVersionId = new Map<string, PendingLineDisplay[]>();
       for (const line of (linesRes.data ?? []) as RecipeLineRow[]) {
-        const ing = itemById.get(line.item_id);
+        let name = 'Unknown item';
+        let unit = 'g';
+
+        if (line.line_type === 'preparation') {
+          const prep = line.preparation_recipe_id
+            ? prepById.get(line.preparation_recipe_id)
+            : undefined;
+          name = prep?.name ?? 'Unknown preparation';
+          unit = prep?.yield_unit ?? 'g';
+        } else if (line.line_type === 'component_dish') {
+          const compDish = line.component_menu_item_id
+            ? dishById.get(line.component_menu_item_id)
+            : undefined;
+          name = compDish?.name ?? 'Unknown dish';
+          unit = 'portions';
+        } else {
+          const ing = line.item_id ? itemById.get(line.item_id) : undefined;
+          name = ing?.name ?? 'Unknown ingredient';
+          unit = ing?.base_unit ?? 'g';
+        }
+
         const list = linesByVersionId.get(line.recipe_version_id) ?? [];
         list.push({
           id: line.id,
-          name: ing?.name ?? 'Unknown ingredient',
+          lineType: line.line_type,
+          name,
           quantityBase: line.quantity_base,
-          baseUnit: ing?.base_unit ?? 'g',
+          unit,
           notes: line.notes ?? null,
         });
         linesByVersionId.set(line.recipe_version_id, list);
@@ -163,8 +228,11 @@ export function ApprovalsPage() {
         return {
           versionId: row.id,
           recipeId: row.recipe_id,
-          menuItemId: recipeObj?.menu_item_id ?? '',
-          dishName: recipeObj?.name ?? 'Untitled dish',
+          kind: recipeObj?.kind ?? 'dish',
+          menuItemId: recipeObj?.menu_item_id ?? null,
+          dishName: recipeObj?.name ?? 'Untitled recipe',
+          yieldQty: recipeObj?.yield_qty ?? null,
+          yieldUnit: recipeObj?.yield_unit ?? null,
           versionNo: row.version_no,
           submittedAt: row.submitted_at,
           createdAt: row.created_at,
@@ -345,6 +413,19 @@ export function ApprovalsPage() {
                       <h2 className="text-base font-semibold text-stone-900">
                         {item.dishName}
                       </h2>
+                      {item.kind === 'preparation' && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
+                          Preparation
+                          {item.yieldQty && item.yieldUnit
+                            ? ` · ${formatQuantityWithUnit(item.yieldQty, item.yieldUnit)}`
+                            : ''}
+                        </span>
+                      )}
+                      {item.kind === 'combo' && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-indigo-50 text-indigo-800 border border-indigo-200">
+                          Platter
+                        </span>
+                      )}
                       <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono font-semibold bg-stone-100 text-stone-800 border border-stone-200">
                         v{item.versionNo}
                       </span>
@@ -393,13 +474,13 @@ export function ApprovalsPage() {
 
                 <div className="px-4 py-3">
                   {item.lines.length === 0 ? (
-                    <p className="text-xs text-stone-500">No ingredient lines recorded.</p>
+                    <p className="text-xs text-stone-500">No recipe lines recorded.</p>
                   ) : (
                     <div className="overflow-x-auto">
                       <table className="w-full text-left text-xs sm:text-sm">
                         <thead>
                           <tr className="border-b border-stone-200 text-xs font-medium text-stone-500">
-                            <th className="py-1.5 pr-4">Ingredient</th>
+                            <th className="py-1.5 pr-4">Item</th>
                             <th className="py-1.5 pr-4 text-right whitespace-nowrap">Quantity</th>
                             <th className="py-1.5">Note</th>
                           </tr>
@@ -408,10 +489,20 @@ export function ApprovalsPage() {
                           {item.lines.map((line) => (
                             <tr key={line.id}>
                               <td className="py-2 pr-4 font-medium text-stone-900">
-                                {line.name}
+                                <span>{line.name}</span>
+                                {line.lineType === 'preparation' && (
+                                  <span className="ml-2 inline-block px-1.5 py-0.5 rounded text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                    Prep
+                                  </span>
+                                )}
+                                {line.lineType === 'component_dish' && (
+                                  <span className="ml-2 inline-block px-1.5 py-0.5 rounded text-[11px] font-medium bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                    Dish
+                                  </span>
+                                )}
                               </td>
                               <td className="py-2 pr-4 text-right font-mono tabular-nums text-stone-900 whitespace-nowrap">
-                                {formatQuantityWithUnit(line.quantityBase, line.baseUnit)}
+                                {formatQuantityWithUnit(line.quantityBase, line.unit)}
                               </td>
                               <td className="py-2 text-stone-600">
                                 {line.notes || '—'}

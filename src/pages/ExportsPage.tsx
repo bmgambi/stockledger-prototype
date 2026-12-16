@@ -104,9 +104,9 @@ export function ExportsPage() {
           .eq('organization_id', organizationId),
         supabase
           .from('recipes')
-          .select('id, organization_id, kind, menu_item_id, name')
+          .select('id, organization_id, kind, menu_item_id, name, yield_qty, yield_unit, active')
           .eq('organization_id', organizationId)
-          .eq('kind', 'dish'),
+          .in('kind', ['dish', 'combo', 'preparation']),
       ]);
 
       if (itemsRes.error || unitsRes.error || catRes.error || dishRes.error || recRes.error) {
@@ -177,7 +177,9 @@ export function ExportsPage() {
           if (versionIds.length > 0) {
             const linesRes = await supabase
               .from('recipe_lines')
-              .select('id, recipe_version_id, line_no, line_type, item_id, quantity_base, notes')
+              .select(
+                'id, recipe_version_id, line_no, line_type, item_id, preparation_recipe_id, component_menu_item_id, quantity_base, notes',
+              )
               .in('recipe_version_id', versionIds)
               .order('line_no', { ascending: true });
 
@@ -237,10 +239,30 @@ export function ExportsPage() {
     return map;
   }, [categories]);
 
+  const dishById = useMemo(() => {
+    const map = new Map<string, MenuItemViewRow>();
+    for (const d of dishes) {
+      map.set(d.id, d);
+    }
+    return map;
+  }, [dishes]);
+
+  const prepById = useMemo(() => {
+    const map = new Map<string, RecipeRow>();
+    for (const rec of recipes) {
+      if (rec.kind === 'preparation') {
+        map.set(rec.id, rec);
+      }
+    }
+    return map;
+  }, [recipes]);
+
   const recipeByMenuId = useMemo(() => {
     const map = new Map<string, RecipeRow>();
     for (const rec of recipes) {
-      map.set(rec.menu_item_id, rec);
+      if (rec.menu_item_id && (rec.kind === 'dish' || rec.kind === 'combo')) {
+        map.set(rec.menu_item_id, rec);
+      }
     }
     return map;
   }, [recipes]);
@@ -383,10 +405,12 @@ export function ExportsPage() {
 
       const headers = [
         'Category',
+        'Kind',
         'Dish',
         'POS code',
         'Portion',
         'Version',
+        'Line type',
         'Ingredient',
         'Quantity',
         'Unit',
@@ -413,6 +437,68 @@ export function ExportsPage() {
           return a.name.localeCompare(b.name);
         });
 
+      const sortedPreparations = recipes
+        .filter((r) => r.kind === 'preparation' && r.active && approvedVersionByRecipeId.has(r.id))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const formatCsvLines = (
+        categoryName: string,
+        kind: string,
+        recipeName: string,
+        posCode: string,
+        portionLabel: string,
+        versionNo: number,
+        lines: RecipeLineRow[],
+      ) => {
+        const result: string[] = [];
+        for (const line of lines) {
+          let itemName = 'Unknown ingredient';
+          let unitName = '';
+
+          if (line.line_type === 'preparation') {
+            const prep = line.preparation_recipe_id
+              ? prepById.get(line.preparation_recipe_id)
+              : undefined;
+            itemName = prep?.name ?? 'Unknown preparation';
+            unitName = prep?.yield_unit ?? '';
+          } else if (line.line_type === 'component_dish') {
+            const compDish = line.component_menu_item_id
+              ? dishById.get(line.component_menu_item_id)
+              : undefined;
+            itemName = compDish?.name ?? 'Unknown dish';
+            unitName = 'portion';
+          } else {
+            const ing = line.item_id ? itemById.get(line.item_id) : undefined;
+            itemName = ing?.name ?? 'Unknown ingredient';
+            unitName = ing?.base_unit ?? '';
+          }
+
+          const rawQty =
+            line.quantity_base === null || line.quantity_base === undefined
+              ? ''
+              : String(line.quantity_base);
+
+          result.push(
+            [
+              categoryName,
+              kind,
+              recipeName,
+              posCode,
+              portionLabel,
+              String(versionNo),
+              line.line_type,
+              itemName,
+              rawQty,
+              unitName,
+              line.notes ?? '',
+            ]
+              .map((cell) => escapeCsvCell(String(cell)))
+              .join(','),
+          );
+        }
+        return result;
+      };
+
       const rows: string[] = [];
       for (const dish of sortedDishes) {
         const rec = recipeByMenuId.get(dish.id);
@@ -425,29 +511,39 @@ export function ExportsPage() {
           ? categoryById.get(dish.category_id)?.name ?? 'Uncategorized'
           : 'Uncategorized';
 
-        for (const line of lines) {
-          const ing = itemById.get(line.item_id);
-          const rawQty =
-            line.quantity_base === null || line.quantity_base === undefined
-              ? ''
-              : String(line.quantity_base);
+        rows.push(
+          ...formatCsvLines(
+            categoryName,
+            rec.kind,
+            dish.name,
+            dish.pos_code ?? '',
+            dish.portion_label ?? '',
+            approvedVer.version_no,
+            lines,
+          ),
+        );
+      }
 
-          rows.push(
-            [
-              categoryName,
-              dish.name,
-              dish.pos_code ?? '',
-              dish.portion_label ?? '',
-              String(approvedVer.version_no),
-              ing?.name ?? 'Unknown ingredient',
-              rawQty,
-              ing?.base_unit ?? '',
-              line.notes ?? '',
-            ]
-              .map((cell) => escapeCsvCell(String(cell)))
-              .join(','),
-          );
-        }
+      for (const prep of sortedPreparations) {
+        const approvedVer = approvedVersionByRecipeId.get(prep.id);
+        if (!approvedVer) continue;
+        const lines = linesByVersionId.get(approvedVer.id) ?? [];
+        const portion =
+          prep.yield_qty !== null && prep.yield_qty !== undefined && prep.yield_unit
+            ? `${prep.yield_qty} ${prep.yield_unit}`
+            : '';
+
+        rows.push(
+          ...formatCsvLines(
+            'Preparation',
+            'preparation',
+            prep.name,
+            '',
+            portion,
+            approvedVer.version_no,
+            lines,
+          ),
+        );
       }
 
       const csvContent = `\uFEFF${[headers.map(escapeCsvCell).join(','), ...rows].join('\r\n')}`;
@@ -471,6 +567,7 @@ export function ExportsPage() {
   };
 
   const activeDishCount = dishes.filter((d) => d.active).length;
+  const activePrepCount = recipes.filter((r) => r.kind === 'preparation' && r.active).length;
   const activeItemCount = items.filter((i) => i.active).length;
   const approvedRecipeDishCount = dishes.filter((d) => {
     if (!d.active) return false;
@@ -479,6 +576,12 @@ export function ExportsPage() {
     const approvedVer = approvedVersionByRecipeId.get(rec.id);
     return Boolean(approvedVer && (linesByVersionId.get(approvedVer.id) ?? []).length > 0);
   }).length;
+  const approvedRecipePrepCount = recipes.filter((r) => {
+    if (r.kind !== 'preparation' || !r.active) return false;
+    const approvedVer = approvedVersionByRecipeId.get(r.id);
+    return Boolean(approvedVer && (linesByVersionId.get(approvedVer.id) ?? []).length > 0);
+  }).length;
+  const totalApprovedRecipeCount = approvedRecipeDishCount + approvedRecipePrepCount;
 
   return (
     <div className="space-y-6">
@@ -554,7 +657,7 @@ export function ExportsPage() {
                 <button
                   type="button"
                   onClick={() => void handleMenuIndex('preview')}
-                  disabled={busyExport !== null || activeDishCount === 0}
+                  disabled={busyExport !== null || (activeDishCount === 0 && activePrepCount === 0)}
                   className="min-h-[44px] flex-1 px-3 py-2.5 rounded-lg border border-stone-300 bg-white text-stone-800 text-sm font-medium hover:bg-stone-50 inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
                   <Eye className="w-4 h-4" aria-hidden="true" />
@@ -563,7 +666,7 @@ export function ExportsPage() {
                 <button
                   type="button"
                   onClick={() => void handleMenuIndex('print')}
-                  disabled={busyExport !== null || activeDishCount === 0}
+                  disabled={busyExport !== null || (activeDishCount === 0 && activePrepCount === 0)}
                   className="min-h-[44px] flex-1 px-3 py-2.5 rounded-lg bg-emerald-800 text-white text-sm font-semibold hover:bg-emerald-900 inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
                   <Printer className="w-4 h-4" aria-hidden="true" />
@@ -579,18 +682,18 @@ export function ExportsPage() {
                   Recipe Breakdown (CSV)
                 </h2>
                 <p className="text-sm text-stone-500 mt-1 leading-relaxed">
-                  Approved dish recipes with one row per ingredient line, exact stored quantities, units, and notes. UTF-8 with BOM.
+                  Approved dish, platter, and preparation recipes with one row per recipe line, exact stored quantities, units, and notes. UTF-8 with BOM.
                 </p>
                 <p className="text-xs font-mono text-stone-500 mt-3 flex items-center gap-1.5">
                   <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{approvedRecipeDishCount} approved recipes · CSV</span>
+                  <span>{totalApprovedRecipeCount} approved recipes · CSV</span>
                 </p>
               </div>
 
               <button
                 type="button"
                 onClick={() => void handleDownloadRecipeBreakdownCsv()}
-                disabled={busyExport !== null || approvedRecipeDishCount === 0}
+                disabled={busyExport !== null || totalApprovedRecipeCount === 0}
                 className="min-h-[44px] w-full px-4 py-2.5 rounded-lg border border-stone-300 bg-white text-stone-900 text-sm font-semibold hover:bg-stone-50 inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 <Download className="w-4 h-4" aria-hidden="true" />
@@ -718,6 +821,8 @@ export function ExportsPage() {
               draftOrPendingVersionByRecipeId={draftOrPendingVersionByRecipeId}
               linesByVersionId={linesByVersionId}
               itemById={itemById}
+              prepById={prepById}
+              dishById={dishById}
             />
           ) : (
             <BlankCountSheetPrint

@@ -20,6 +20,7 @@ import {
   validateAndBuildRecipeLines,
   type DishIngredientsEditorHandle,
   type DraftIngredientLine,
+  type PrepSubLinePreview,
 } from '../components/DishIngredientsEditor';
 import { SheetModal } from '../components/SheetModal';
 import { EmptyState, ErrorBanner, LoadingRows, SuccessBanner } from '../components/StateViews';
@@ -38,14 +39,16 @@ import {
   notifyApprovalsUpdated,
 } from '../lib/recipeStatus';
 import { getSupabaseClient } from '../lib/supabase';
-import type {
-  ItemRow,
-  MenuCategoryRow,
-  MenuItemViewRow,
-  RecipeLineInput,
-  RecipeLineRow,
-  RecipeRow,
-  RecipeVersionRow,
+import {
+  BASE_UNITS,
+  type BaseUnit,
+  type ItemRow,
+  type MenuCategoryRow,
+  type MenuItemViewRow,
+  type RecipeLineInput,
+  type RecipeLineRow,
+  type RecipeRow,
+  type RecipeVersionRow,
 } from '../lib/types';
 
 const SUGGESTED_CATEGORIES = [
@@ -97,6 +100,7 @@ const DEFAULT_DISH_FORM: DishFormState = {
 
 interface RecipeSummary {
   recipeId: string;
+  kind: 'dish' | 'preparation' | 'combo';
   versionId: string;
   status: string;
   rejectionReason: string | null;
@@ -105,24 +109,53 @@ interface RecipeSummary {
   lines: RecipeLineRow[];
 }
 
+interface PrepFormState {
+  name: string;
+  yield_qty: string;
+  yield_unit: BaseUnit;
+}
+
+const DEFAULT_PREP_FORM: PrepFormState = {
+  name: '',
+  yield_qty: '',
+  yield_unit: 'g',
+};
+
 export function MenuPage() {
   const { organizationId, orgSettings, can } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const targetDishParam = searchParams.get('dish');
+  const tabParam = searchParams.get('tab');
 
   const canEditMenu = can('menu.edit');
   const canViewRecipes = can('recipes.view');
   const canEditRecipes = can('recipes.edit');
   const currencyCode = orgSettings?.currency_code ?? '';
 
+  const [activeTab, setActiveTab] = useState<'dishes' | 'preparations'>(
+    tabParam === 'preparations' ? 'preparations' : 'dishes',
+  );
+
+  useEffect(() => {
+    if (tabParam === 'preparations') {
+      setActiveTab('preparations');
+    } else if (tabParam === 'dishes') {
+      setActiveTab('dishes');
+    }
+  }, [tabParam]);
+
   const [categories, setCategories] = useState<MenuCategoryRow[]>([]);
   const [dishes, setDishes] = useState<MenuItemViewRow[]>([]);
   const [items, setItems] = useState<ItemRow[]>([]);
+  const [preparations, setPreparations] = useState<RecipeRow[]>([]);
   const [recipeSummaryByDishId, setRecipeSummaryByDishId] = useState<
     Map<string, RecipeSummary>
   >(() => new Map());
-  const [recipeIdByDishId, setRecipeIdByDishId] = useState<Map<string, string>>(
+  const [recipeSummaryByPrepId, setRecipeSummaryByPrepId] = useState<
+    Map<string, RecipeSummary>
+  >(() => new Map());
+  const [recipeByDishId, setRecipeByDishId] = useState<Map<string, RecipeRow>>(
     () => new Map(),
   );
 
@@ -139,6 +172,7 @@ export function MenuPage() {
   const [dishModalOpen, setDishModalOpen] = useState(false);
   const [editingDish, setEditingDish] = useState<MenuItemViewRow | null>(null);
   const [dishForm, setDishForm] = useState<DishFormState>(DEFAULT_DISH_FORM);
+  const [dishRecipeKind, setDishRecipeKind] = useState<'dish' | 'combo'>('dish');
   const [dishLines, setDishLines] = useState<DraftIngredientLine[]>([]);
   const [dishFormError, setDishFormError] = useState<string | null>(null);
   const [dishRecipeSuccess, setDishRecipeSuccess] = useState<string | null>(null);
@@ -147,6 +181,14 @@ export function MenuPage() {
   const [confirmSubmitDishModal, setConfirmSubmitDishModal] = useState(false);
   const [submittingDishRecipe, setSubmittingDishRecipe] = useState(false);
   const dishEditorRef = useRef<DishIngredientsEditorHandle | null>(null);
+
+  // Preparation modal
+  const [prepModalOpen, setPrepModalOpen] = useState(false);
+  const [editingPrep, setEditingPrep] = useState<RecipeRow | null>(null);
+  const [prepForm, setPrepForm] = useState<PrepFormState>(DEFAULT_PREP_FORM);
+  const [prepFormError, setPrepFormError] = useState<string | null>(null);
+  const [savingPrep, setSavingPrep] = useState(false);
+  const [confirmPrepToggle, setConfirmPrepToggle] = useState<RecipeRow | null>(null);
 
   // Category modal (+ Category / Rename)
   const [catModalOpen, setCatModalOpen] = useState(false);
@@ -187,9 +229,9 @@ export function MenuPage() {
           .order('name', { ascending: true }),
         supabase
           .from('recipes')
-          .select('id, organization_id, kind, menu_item_id, name')
+          .select('id, organization_id, kind, menu_item_id, name, yield_qty, yield_unit, active')
           .eq('organization_id', organizationId)
-          .eq('kind', 'dish'),
+          .order('name', { ascending: true }),
         supabase
           .from('items')
           .select('id, organization_id, name, category, item_type, base_unit, yield_pct, supplier, active')
@@ -223,13 +265,20 @@ export function MenuPage() {
       setDishes(loadedDishes);
       setItems(loadedItems);
 
-      const idByDish = new Map<string, string>();
-      for (const rec of loadedRecipes) {
-        idByDish.set(rec.menu_item_id, rec.id);
-      }
-      setRecipeIdByDishId(idByDish);
+      const loadedPreps = loadedRecipes.filter((r) => r.kind === 'preparation');
+      setPreparations(loadedPreps);
 
-      const summaryMap = new Map<string, RecipeSummary>();
+      const recByDish = new Map<string, RecipeRow>();
+      for (const rec of loadedRecipes) {
+        if ((rec.kind === 'dish' || rec.kind === 'combo') && rec.menu_item_id) {
+          recByDish.set(rec.menu_item_id, rec);
+        }
+      }
+      setRecipeByDishId(recByDish);
+
+      const dishSummaryMap = new Map<string, RecipeSummary>();
+      const prepSummaryMap = new Map<string, RecipeSummary>();
+
       if (loadedRecipes.length > 0) {
         const recipeIds = loadedRecipes.map((r) => r.id);
         const verRes = await supabase
@@ -259,7 +308,9 @@ export function MenuPage() {
           if (verIds.length > 0) {
             const linesRes = await supabase
               .from('recipe_lines')
-              .select('id, recipe_version_id, line_no, line_type, item_id, quantity_base, notes')
+              .select(
+                'id, recipe_version_id, line_no, line_type, item_id, preparation_recipe_id, component_menu_item_id, quantity_base, notes',
+              )
               .in('recipe_version_id', verIds)
               .order('line_no', { ascending: true });
 
@@ -280,20 +331,27 @@ export function MenuPage() {
           for (const rec of loadedRecipes) {
             const latestVer = latestVerByRecipe.get(rec.id);
             if (latestVer) {
-              summaryMap.set(rec.menu_item_id, {
+              const summary: RecipeSummary = {
                 recipeId: rec.id,
+                kind: rec.kind,
                 versionId: latestVer.id,
                 status: latestVer.status,
                 rejectionReason: latestVer.rejection_reason ?? null,
                 submittedAt: latestVer.submitted_at ?? null,
                 decidedAt: latestVer.decided_at ?? null,
                 lines: linesByVerId.get(latestVer.id) ?? [],
-              });
+              };
+              if (rec.kind === 'preparation') {
+                prepSummaryMap.set(rec.id, summary);
+              } else if (rec.menu_item_id) {
+                dishSummaryMap.set(rec.menu_item_id, summary);
+              }
             }
           }
         }
       }
-      setRecipeSummaryByDishId(summaryMap);
+      setRecipeSummaryByDishId(dishSummaryMap);
+      setRecipeSummaryByPrepId(prepSummaryMap);
     } catch (err) {
       setLoadError(toFriendlyError(err, 'Could not load menu data.'));
     } finally {
@@ -312,6 +370,70 @@ export function MenuPage() {
     }
     return map;
   }, [items]);
+
+  const prepById = useMemo(() => {
+    const map = new Map<string, RecipeRow>();
+    for (const p of preparations) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [preparations]);
+
+  const dishById = useMemo(() => {
+    const map = new Map<string, MenuItemViewRow>();
+    for (const d of dishes) {
+      map.set(d.id, d);
+    }
+    return map;
+  }, [dishes]);
+
+  const componentDishesForPlatter = useMemo(() => {
+    return dishes.filter((d) => {
+      if (!d.active) return false;
+      if (editingDish && d.id === editingDish.id) return false;
+      const rec = recipeByDishId.get(d.id);
+      return rec?.kind === 'dish';
+    });
+  }, [dishes, recipeByDishId, editingDish]);
+
+  const prepLinesByPrepId = useMemo(() => {
+    const map = new Map<string, PrepSubLinePreview[]>();
+    for (const [prepId, summary] of recipeSummaryByPrepId.entries()) {
+      const subLines: PrepSubLinePreview[] = [];
+      for (const line of summary.lines) {
+        if (line.line_type === 'preparation') {
+          const subPrep = line.preparation_recipe_id
+            ? prepById.get(line.preparation_recipe_id)
+            : undefined;
+          subLines.push({
+            name: subPrep?.name ?? 'Unknown preparation',
+            quantity: line.quantity_base,
+            unit: subPrep?.yield_unit ?? 'g',
+            notes: line.notes,
+          });
+        } else if (line.line_type === 'ingredient') {
+          const ing = line.item_id ? itemById.get(line.item_id) : undefined;
+          subLines.push({
+            name: ing?.name ?? 'Unknown ingredient',
+            quantity: line.quantity_base,
+            unit: ing?.base_unit ?? 'g',
+            notes: line.notes,
+          });
+        }
+      }
+      map.set(prepId, subLines);
+    }
+    return map;
+  }, [recipeSummaryByPrepId, prepById, itemById]);
+
+  const filteredPreparations = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return preparations.filter((prep) => {
+      if (!showInactive && !prep.active) return false;
+      if (q && !prep.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [preparations, search, showInactive]);
 
   const activeCategories = useMemo(
     () =>
@@ -569,6 +691,7 @@ export function MenuPage() {
       category_id:
         selectedCategoryId !== 'all' ? selectedCategoryId : activeCategories[0]?.id ?? '',
     });
+    setDishRecipeKind('dish');
     setDishLines([]);
     setDishFormError(null);
     setDishRecipeSuccess(null);
@@ -593,12 +716,155 @@ export function MenuPage() {
           ? new Decimal(dish.current_price).toFixed(2)
           : '',
     });
+    const existingRec = recipeByDishId.get(dish.id);
+    setDishRecipeKind(existingRec?.kind === 'combo' ? 'combo' : 'dish');
     const summary = recipeSummaryByDishId.get(dish.id);
-    setDishLines(summary ? recipeLinesToDraftLines(summary.lines, itemById) : []);
+    setDishLines(summary ? recipeLinesToDraftLines(summary.lines, itemById, prepById) : []);
     setDishFormError(null);
     setDishRecipeSuccess(null);
     setModalUnlockApprovedEdit(false);
     setDishModalOpen(true);
+  };
+
+  const openCreatePrep = () => {
+    setActionError(null);
+    setActionSuccess(null);
+    setEditingPrep(null);
+    setPrepForm(DEFAULT_PREP_FORM);
+    setPrepFormError(null);
+    setPrepModalOpen(true);
+  };
+
+  const openEditPrep = (prep: RecipeRow) => {
+    setActionError(null);
+    setActionSuccess(null);
+    setEditingPrep(prep);
+    setPrepForm({
+      name: prep.name,
+      yield_qty:
+        prep.yield_qty !== null && prep.yield_qty !== undefined
+          ? String(prep.yield_qty)
+          : '',
+      yield_unit: prep.yield_unit ?? 'g',
+    });
+    setPrepFormError(null);
+    setPrepModalOpen(true);
+  };
+
+  const handleSavePrep = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canEditRecipes) return;
+    setPrepFormError(null);
+    setActionError(null);
+    setActionSuccess(null);
+
+    const trimmedName = prepForm.name.trim();
+    if (!trimmedName) {
+      setPrepFormError('Preparation name is required.');
+      return;
+    }
+
+    const yieldDec = parseDecimal(prepForm.yield_qty);
+    if (!yieldDec || yieldDec.lte(0)) {
+      setPrepFormError('Batch yield quantity must be above 0.');
+      return;
+    }
+
+    if (!organizationId) {
+      setPrepFormError('No active business membership found.');
+      return;
+    }
+
+    setSavingPrep(true);
+    try {
+      const supabase = getSupabaseClient();
+      const yieldNum = decimalToPayloadNumber(yieldDec, 3);
+
+      if (editingPrep) {
+        const { error } = await supabase
+          .from('recipes')
+          .update({
+            name: trimmedName,
+            yield_qty: yieldNum,
+            yield_unit: prepForm.yield_unit,
+          })
+          .eq('id', editingPrep.id)
+          .eq('organization_id', organizationId);
+
+        if (error) {
+          setPrepFormError(toFriendlyError(error));
+          return;
+        }
+        setPrepModalOpen(false);
+        setActionSuccess(`Updated preparation "${trimmedName}".`);
+        await loadData();
+      } else {
+        const { data: created, error } = await supabase
+          .from('recipes')
+          .insert({
+            organization_id: organizationId,
+            kind: 'preparation',
+            name: trimmedName,
+            yield_qty: yieldNum,
+            yield_unit: prepForm.yield_unit,
+          })
+          .select('id')
+          .single();
+
+        if (error || !created) {
+          setPrepFormError(toFriendlyError(error));
+          return;
+        }
+        setPrepModalOpen(false);
+        setActionSuccess(`Created preparation "${trimmedName}".`);
+        await loadData();
+      }
+    } catch (err) {
+      setPrepFormError(toFriendlyError(err));
+    } finally {
+      setSavingPrep(false);
+    }
+  };
+
+  const handleConfirmTogglePrep = async () => {
+    if (!canEditRecipes || !confirmPrepToggle) return;
+    setTogglingState(true);
+    setActionError(null);
+    setActionSuccess(null);
+
+    try {
+      if (!organizationId) {
+        setActionError('No active business membership found.');
+        setConfirmPrepToggle(null);
+        return;
+      }
+      const nextActive = !confirmPrepToggle.active;
+      const supabase = getSupabaseClient();
+      const { error } = await supabase
+        .from('recipes')
+        .update({ active: nextActive })
+        .eq('id', confirmPrepToggle.id)
+        .eq('organization_id', organizationId);
+
+      if (error) {
+        setActionError(toFriendlyError(error));
+        setConfirmPrepToggle(null);
+        return;
+      }
+
+      setActionSuccess(
+        nextActive
+          ? `Reactivated preparation "${confirmPrepToggle.name}".`
+          : `Deactivated preparation "${confirmPrepToggle.name}".`,
+      );
+      setConfirmPrepToggle(null);
+      await loadData();
+    } catch (err) {
+      setActionError(toFriendlyError(err));
+      setConfirmPrepToggle(null);
+    } finally {
+      setTogglingState(false);
+    }
   };
 
   const dishesLatestRef = useRef(dishes);
@@ -610,6 +876,7 @@ export function MenuPage() {
     if (!targetDishParam || loading) return;
     const match = dishesLatestRef.current.find((d) => d.id === targetDishParam);
     if (match) {
+      setActiveTab('dishes');
       openEditDishLatestRef.current(match);
     }
     setSearchParams({}, { replace: true });
@@ -744,9 +1011,23 @@ export function MenuPage() {
         mergedItemMap.set(created.id, created);
       }
 
+      const existingDishRecipe = editingDish ? recipeByDishId.get(editingDish.id) : undefined;
+      const effectiveDishRecipeKind: 'dish' | 'combo' =
+        existingDishRecipe?.kind === 'combo'
+          ? 'combo'
+          : existingDishRecipe?.kind === 'dish'
+            ? 'dish'
+            : dishRecipeKind;
+
       let payloadLines: RecipeLineInput[] = [];
       if (dishModalIngredientsEditable && combinedLines.length > 0) {
-        const validated = validateAndBuildRecipeLines(combinedLines, mergedItemMap);
+        const validated = validateAndBuildRecipeLines(
+          combinedLines,
+          mergedItemMap,
+          prepById,
+          dishById,
+          effectiveDishRecipeKind,
+        );
         if (validated.error) {
           setDishFormError(
             addedItems.length > 0
@@ -762,7 +1043,7 @@ export function MenuPage() {
         editingDishSummary.lines.length > 0 &&
         combinedLines.length === 0
       ) {
-        setDishFormError('Keep at least one ingredient in this dish recipe.');
+        setDishFormError('Keep at least one line in this dish recipe.');
         return;
       }
 
@@ -843,17 +1124,17 @@ export function MenuPage() {
         }
       }
 
-      // Step 4: If the dish has ingredient lines, find/create recipes row and call save_recipe_draft
+      // Step 4: If the dish has recipe lines, find/create recipes row and call save_recipe_draft
       if (dishModalIngredientsEditable && payloadLines.length > 0) {
         let targetRecipeId =
-          recipeIdByDishId.get(targetDishId) ?? editingDishSummary?.recipeId ?? null;
+          recipeByDishId.get(targetDishId)?.id ?? editingDishSummary?.recipeId ?? null;
 
         if (!targetRecipeId) {
           const { data: existingRecipe, error: findRecErr } = await supabase
             .from('recipes')
             .select('id')
             .eq('organization_id', organizationId)
-            .eq('kind', 'dish')
+            .in('kind', ['dish', 'combo'])
             .eq('menu_item_id', targetDishId)
             .maybeSingle();
 
@@ -875,7 +1156,7 @@ export function MenuPage() {
             .from('recipes')
             .insert({
               organization_id: organizationId,
-              kind: 'dish',
+              kind: effectiveDishRecipeKind,
               menu_item_id: targetDishId,
               name: trimmedName,
             })
@@ -902,7 +1183,7 @@ export function MenuPage() {
           await loadData();
           setDishModalOpen(false);
           setActionError(
-            'The dish was saved, but the recipe could not be saved. Open the dish and press Save again.',
+            `The dish was saved, but the recipe could not be saved: ${toFriendlyError(rpcErr)}`,
           );
           return;
         }
@@ -1001,20 +1282,64 @@ export function MenuPage() {
             Menu
           </h1>
           <p className="text-sm text-stone-500 mt-0.5">
-            Menu categories, dishes, selling prices, allergens, and recipes.
+            Dishes, platters, sub-recipes &amp; bulk preparations, selling prices, and recipes.
           </p>
         </div>
 
-        {canEditMenu && (
-          <button
-            type="button"
-            onClick={openCreateDish}
-            className="min-h-[44px] px-4 py-2.5 rounded-lg bg-emerald-800 text-white text-sm font-medium hover:bg-emerald-900 active:scale-[0.99] inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" aria-hidden="true" />
-            <span>+ Add dish</span>
-          </button>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {activeTab === 'dishes' && canEditMenu && (
+            <button
+              type="button"
+              onClick={openCreateDish}
+              className="min-h-[44px] px-4 py-2.5 rounded-lg bg-emerald-800 text-white text-sm font-medium hover:bg-emerald-900 active:scale-[0.99] inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              <span>Add dish</span>
+            </button>
+          )}
+          {activeTab === 'preparations' && canEditRecipes && (
+            <button
+              type="button"
+              onClick={openCreatePrep}
+              className="min-h-[44px] px-4 py-2.5 rounded-lg bg-emerald-800 text-white text-sm font-medium hover:bg-emerald-900 active:scale-[0.99] inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              <span>Add preparation</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Sub-navigation: Dishes & Platters vs Preparations */}
+      <div className="inline-flex rounded-xl border border-stone-200 bg-white p-1 gap-1">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('dishes');
+            setSearchParams({}, { replace: true });
+          }}
+          className={`min-h-[40px] px-4 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+            activeTab === 'dishes'
+              ? 'bg-emerald-800 text-white'
+              : 'text-stone-700 hover:bg-stone-100'
+          }`}
+        >
+          Dishes &amp; Platters
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('preparations');
+            setSearchParams({ tab: 'preparations' }, { replace: true });
+          }}
+          className={`min-h-[40px] px-4 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+            activeTab === 'preparations'
+              ? 'bg-emerald-800 text-white'
+              : 'text-stone-700 hover:bg-stone-100'
+          }`}
+        >
+          Preparations ({preparations.filter((p) => p.active).length})
+        </button>
       </div>
 
       {actionError && <ErrorBanner message={actionError} />}
@@ -1022,49 +1347,51 @@ export function MenuPage() {
 
       {/* Categories Bar + Search */}
       <div className="bg-white border border-stone-200 rounded-xl p-3.5 sm:p-4 space-y-3">
-        {/* Category chips */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSelectedCategoryId('all')}
-            className={`min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-              selectedCategoryId === 'all'
-                ? 'bg-emerald-800 text-white border-emerald-800'
-                : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
-            }`}
-          >
-            All
-          </button>
-
-          {activeCategories.map((cat) => (
+        {/* Category chips (only on Dishes & Platters tab) */}
+        {activeTab === 'dishes' && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              key={cat.id}
               type="button"
-              onClick={() => setSelectedCategoryId(cat.id)}
+              onClick={() => setSelectedCategoryId('all')}
               className={`min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-                selectedCategoryId === cat.id
+                selectedCategoryId === 'all'
                   ? 'bg-emerald-800 text-white border-emerald-800'
                   : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
               }`}
             >
-              {cat.name}
+              All
             </button>
-          ))}
 
-          {canEditMenu && (
-            <button
-              type="button"
-              onClick={openAddCategoryModal}
-              className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium border border-dashed border-stone-300 text-stone-700 hover:bg-stone-50 inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Category</span>
-            </button>
-          )}
-        </div>
+            {activeCategories.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setSelectedCategoryId(cat.id)}
+                className={`min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                  selectedCategoryId === cat.id
+                    ? 'bg-emerald-800 text-white border-emerald-800'
+                    : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
+                }`}
+              >
+                {cat.name}
+              </button>
+            ))}
+
+            {canEditMenu && (
+              <button
+                type="button"
+                onClick={openAddCategoryModal}
+                className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium border border-dashed border-stone-300 text-stone-700 hover:bg-stone-50 inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Category</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Selected Category Management Controls */}
-        {canEditMenu && selectedCategoryObj && (
+        {activeTab === 'dishes' && canEditMenu && selectedCategoryObj && (
           <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-stone-100 text-xs">
             <span className="text-stone-500 font-medium mr-1">
               {selectedCategoryObj.name}:
@@ -1105,7 +1432,7 @@ export function MenuPage() {
         )}
 
         {/* Quick-Create Suggestions if no active categories exist yet */}
-        {!loading && activeCategories.length === 0 && canEditMenu && (
+        {activeTab === 'dishes' && !loading && activeCategories.length === 0 && canEditMenu && (
           <div className="pt-2 border-t border-stone-100 space-y-2">
             <p className="text-xs text-stone-500">
               No menu categories yet — tap a suggestion to create it:
@@ -1136,8 +1463,16 @@ export function MenuPage() {
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search dishes or POS codes..."
-              aria-label="Search dishes or POS codes"
+              placeholder={
+                activeTab === 'preparations'
+                  ? 'Search preparations...'
+                  : 'Search dishes or POS codes...'
+              }
+              aria-label={
+                activeTab === 'preparations'
+                  ? 'Search preparations'
+                  : 'Search dishes or POS codes'
+              }
               className="w-full min-h-[44px] pl-10 pr-3.5 py-2 text-sm bg-stone-50 border border-stone-200 rounded-lg text-stone-900 placeholder:text-stone-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
             />
           </div>
@@ -1156,11 +1491,182 @@ export function MenuPage() {
         </div>
       </div>
 
-      {/* Dish List Grouped by Category */}
+      {/* Main Content List: Dishes & Platters OR Preparations */}
       {loading ? (
         <LoadingRows rows={6} />
       ) : loadError ? (
         <ErrorBanner message={loadError} onRetry={() => void loadData()} />
+      ) : activeTab === 'preparations' ? (
+        filteredPreparations.length === 0 ? (
+          <EmptyState
+            title={
+              preparations.length === 0
+                ? 'No preparations yet'
+                : 'No matching preparations'
+            }
+            description={
+              preparations.length === 0
+                ? 'Create sub-recipes (like Stew Base) or bulk staff meals (like Staff Lunch Batch) with their batch yield.'
+                : 'Try clearing your search or showing inactive items.'
+            }
+            action={
+              preparations.length === 0 && canEditRecipes ? (
+                <button
+                  type="button"
+                  onClick={openCreatePrep}
+                  className="min-h-[44px] px-4 py-2.5 rounded-lg bg-emerald-800 text-white text-sm font-medium hover:bg-emerald-900 inline-flex items-center gap-2"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                  <span>Add preparation</span>
+                </button>
+              ) : undefined
+            }
+          />
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {filteredPreparations.map((prep) => {
+              const summary = recipeSummaryByPrepId.get(prep.id);
+              const lines = summary?.lines ?? [];
+              const hasLines = lines.length > 0;
+
+              return (
+                <article
+                  key={prep.id}
+                  className={`bg-white border border-stone-200 rounded-xl p-4 flex flex-col justify-between gap-3 ${
+                    prep.active ? '' : 'opacity-75 bg-stone-50'
+                  }`}
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-semibold text-stone-900">
+                            {prep.name}
+                          </h3>
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium border ${getRecipeStatusBadgeClass(
+                              summary?.status ?? null,
+                            )}`}
+                          >
+                            {formatRecipeStatus(summary?.status ?? null)}
+                          </span>
+                          {!prep.active && (
+                            <span className="px-2 py-0.5 rounded text-xs font-medium bg-stone-200 text-stone-600">
+                              Inactive
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-stone-500 mt-0.5">
+                          makes{' '}
+                          <span className="font-mono font-medium text-stone-700">
+                            {formatQuantityWithUnit(prep.yield_qty, prep.yield_unit ?? 'g')}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+
+                    {hasLines ? (
+                      <div className="rounded-lg bg-stone-50 border border-stone-200/80 px-3 py-2 space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-medium text-stone-500 uppercase tracking-wide">
+                          <span>Recipe lines ({lines.length})</span>
+                          <span
+                            className={`normal-case tracking-normal px-1.5 py-0.5 rounded border text-[11px] font-medium ${getRecipeStatusBadgeClass(
+                              summary?.status ?? null,
+                            )}`}
+                          >
+                            {formatRecipeStatus(summary?.status ?? null)}
+                          </span>
+                        </div>
+                        <ul className="divide-y divide-stone-200/60 text-xs">
+                          {lines.map((line) => {
+                            const ing = line.item_id ? itemById.get(line.item_id) : undefined;
+                            const subPrep = line.preparation_recipe_id
+                              ? prepById.get(line.preparation_recipe_id)
+                              : undefined;
+                            const label =
+                              line.line_type === 'preparation'
+                                ? subPrep?.name ?? 'Unknown preparation'
+                                : ing?.name ?? 'Unknown ingredient';
+                            const unit =
+                              line.line_type === 'preparation'
+                                ? subPrep?.yield_unit ?? 'g'
+                                : ing?.base_unit ?? 'g';
+                            return (
+                              <li
+                                key={line.id}
+                                className="py-1 flex items-baseline justify-between gap-2"
+                              >
+                                <span className="text-stone-800 font-medium truncate">
+                                  {label}
+                                  {line.notes ? (
+                                    <span className="text-stone-500 font-normal">
+                                      {' '}
+                                      ({line.notes})
+                                    </span>
+                                  ) : null}
+                                </span>
+                                <span className="font-mono tabular-nums text-stone-900 shrink-0">
+                                  {formatQuantityWithUnit(line.quantity_base, unit)}
+                                </span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    ) : (
+                      <div className="pt-0.5 flex flex-wrap items-center gap-2">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium border ${getRecipeStatusBadgeClass(
+                            summary?.status ?? null,
+                          )}`}
+                        >
+                          {formatRecipeStatus(summary?.status ?? null)}
+                        </span>
+                        <span className="text-xs text-stone-400">
+                          No lines recorded yet
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-stone-100">
+                    {canViewRecipes && (
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/recipes/prep/${prep.id}`)}
+                        className="min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-lg bg-stone-900 text-white hover:bg-stone-800 inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{hasLines ? 'Full recipe' : 'Add recipe'}</span>
+                      </button>
+                    )}
+
+                    {canEditRecipes && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditPrep(prep)}
+                          className="min-h-[44px] px-3 py-2 text-xs font-medium rounded-lg border border-stone-200 bg-white text-stone-800 hover:bg-stone-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 text-stone-500" aria-hidden="true" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmPrepToggle(prep)}
+                          className="min-h-[44px] px-3 py-2 text-xs font-medium rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Power className="w-3.5 h-3.5 text-stone-500" aria-hidden="true" />
+                          <span>{prep.active ? 'Deactivate' : 'Reactivate'}</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )
       ) : groupedDishes.length === 0 ? (
         <EmptyState
           title={dishes.length === 0 ? 'No dishes on the menu yet' : 'No matching dishes'}
@@ -1215,6 +1721,11 @@ export function MenuPage() {
                               <h3 className="text-base font-semibold text-stone-900">
                                 {dish.name}
                               </h3>
+                              {recipeByDishId.get(dish.id)?.kind === 'combo' && (
+                                <span className="px-2 py-0.5 rounded text-xs font-medium bg-emerald-50 text-emerald-900 border border-emerald-200">
+                                  Platter
+                                </span>
+                              )}
                               {!dish.active && (
                                 <span className="px-2 py-0.5 rounded text-xs font-medium bg-stone-200 text-stone-600">
                                   Inactive
@@ -1249,7 +1760,7 @@ export function MenuPage() {
                         {hasLines ? (
                           <div className="rounded-lg bg-stone-50 border border-stone-200/80 px-3 py-2 space-y-1.5">
                             <div className="flex items-center justify-between text-[11px] font-medium text-stone-500 uppercase tracking-wide">
-                              <span>Ingredients ({recipeLines.length})</span>
+                              <span>Recipe ({recipeLines.length})</span>
                               <span
                                 className={`normal-case tracking-normal px-1.5 py-0.5 rounded border text-[11px] font-medium ${getRecipeStatusBadgeClass(
                                   summary?.status ?? null,
@@ -1260,14 +1771,32 @@ export function MenuPage() {
                             </div>
                             <ul className="divide-y divide-stone-200/60 text-xs">
                               {recipeLines.map((line) => {
-                                const ing = itemById.get(line.item_id);
+                                const ing = line.item_id ? itemById.get(line.item_id) : undefined;
+                                const subPrep = line.preparation_recipe_id
+                                  ? prepById.get(line.preparation_recipe_id)
+                                  : undefined;
+                                const compDish = line.component_menu_item_id
+                                  ? dishById.get(line.component_menu_item_id)
+                                  : undefined;
+                                const lineLabel =
+                                  line.line_type === 'preparation'
+                                    ? subPrep?.name ?? 'Unknown preparation'
+                                    : line.line_type === 'component_dish'
+                                      ? compDish?.name ?? 'Unknown dish'
+                                      : ing?.name ?? 'Unknown ingredient';
+                                const lineUnit =
+                                  line.line_type === 'preparation'
+                                    ? subPrep?.yield_unit ?? 'g'
+                                    : line.line_type === 'component_dish'
+                                      ? 'portions'
+                                      : ing?.base_unit ?? 'g';
                                 return (
                                   <li
                                     key={line.id}
                                     className="py-1 flex items-baseline justify-between gap-2"
                                   >
                                     <span className="text-stone-800 font-medium truncate">
-                                      {ing?.name ?? 'Unknown ingredient'}
+                                      {lineLabel}
                                       {line.notes ? (
                                         <span className="text-stone-500 font-normal">
                                           {' '}
@@ -1276,10 +1805,7 @@ export function MenuPage() {
                                       ) : null}
                                     </span>
                                     <span className="font-mono tabular-nums text-stone-900 shrink-0">
-                                      {formatQuantityWithUnit(
-                                        line.quantity_base,
-                                        ing?.base_unit ?? 'g',
-                                      )}
+                                      {formatQuantityWithUnit(line.quantity_base, lineUnit)}
                                     </span>
                                   </li>
                                 );
@@ -1491,13 +2017,15 @@ export function MenuPage() {
             </span>
           </label>
 
-          {/* Ingredients & Quantities Section Right Inside Dish Modal */}
+          {/* Recipe Lines Section Right Inside Dish Modal */}
           <div className="pt-4 border-t border-stone-200 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-sm font-semibold text-stone-900">
-                    Ingredients &amp; quantities for this dish
+                    {dishRecipeKind === 'combo'
+                      ? 'Platter dishes & ingredients'
+                      : 'Ingredients & preparations'}
                   </h3>
                   <span
                     className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium border ${getRecipeStatusBadgeClass(
@@ -1508,13 +2036,15 @@ export function MenuPage() {
                   </span>
                 </div>
                 <p className="text-xs text-stone-500 mt-0.5">
-                  Measure every ingredient used to prepare this exact dish.
+                  {dishRecipeKind === 'combo'
+                    ? 'Combine component dishes and extra ingredients for this platter.'
+                    : 'Measure every ingredient or preparation used to make this dish.'}
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 {dishLines.length > 0 && (
                   <span className="text-xs font-mono text-stone-500">
-                    {dishLines.length} {dishLines.length === 1 ? 'item' : 'items'}
+                    {dishLines.length} {dishLines.length === 1 ? 'line' : 'lines'}
                   </span>
                 )}
                 {editingDishStatus === 'draft' &&
@@ -1533,6 +2063,52 @@ export function MenuPage() {
                   )}
               </div>
             </div>
+
+            {/* Dish vs Platter checkbox (only changeable before first recipe is saved) */}
+            {!(editingDish && recipeByDishId.has(editingDish.id)) ? (
+              <label className="min-h-[44px] rounded-lg bg-stone-50 border border-stone-200 px-3 py-2.5 flex items-center gap-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={dishRecipeKind === 'combo'}
+                  disabled={!canEditRecipes}
+                  onChange={(e) => {
+                    const nextKind = e.target.checked ? 'combo' : 'dish';
+                    setDishRecipeKind(nextKind);
+                    setDishLines((prev) =>
+                      prev.filter((l) =>
+                        nextKind === 'combo'
+                          ? l.line_type !== 'preparation'
+                          : l.line_type !== 'component_dish',
+                      ),
+                    );
+                  }}
+                  className="w-5 h-5 rounded border-stone-300 text-emerald-800 focus:ring-emerald-800"
+                />
+                <div>
+                  <span className="text-sm font-medium text-stone-800 block">
+                    This is a platter (combo of several dishes)
+                  </span>
+                  <span className="text-xs text-stone-500 block">
+                    Decides the recipe type when the first recipe is saved and cannot change afterwards.
+                  </span>
+                </div>
+              </label>
+            ) : (
+              <div className="rounded-lg bg-stone-50 border border-stone-200 px-3 py-2 flex flex-wrap items-center gap-2 text-xs text-stone-600">
+                <span>Recipe type:</span>
+                {recipeByDishId.get(editingDish.id)?.kind === 'combo' ? (
+                  <>
+                    <span className="font-semibold text-stone-900">Platter (combo)</span>
+                    <span className="px-2 py-0.5 rounded text-xs font-medium bg-emerald-50 text-emerald-900 border border-emerald-200">
+                      Platter
+                    </span>
+                  </>
+                ) : (
+                  <span className="font-semibold text-stone-900">Standard dish</span>
+                )}
+                <span className="text-stone-400">· cannot be changed once saved</span>
+              </div>
+            )}
 
             {dishRecipeSuccess && <SuccessBanner message={dishRecipeSuccess} />}
 
@@ -1611,6 +2187,11 @@ export function MenuPage() {
               }
               editable={dishModalIngredientsEditable}
               compact
+              recipeKind={dishRecipeKind}
+              preparations={preparations}
+              prepLinesByPrepId={prepLinesByPrepId}
+              componentDishes={componentDishesForPlatter}
+              currentRecipeId={editingDish ? recipeByDishId.get(editingDish.id)?.id ?? null : null}
             />
           </div>
 
@@ -1772,6 +2353,133 @@ export function MenuPage() {
             </button>
           </div>
         </div>
+      </SheetModal>
+
+      {/* Add / Edit Preparation Modal */}
+      <SheetModal
+        open={prepModalOpen}
+        onClose={() => setPrepModalOpen(false)}
+        title={editingPrep ? `Edit "${editingPrep.name}"` : 'Add preparation'}
+        subtitle="Sub-recipes (e.g. Stew Base) or bulk staff meals (e.g. Staff Lunch Batch)."
+      >
+        <form onSubmit={(e) => void handleSavePrep(e)} className="space-y-4">
+          {prepFormError && <ErrorBanner message={prepFormError} />}
+
+          <div>
+            <label htmlFor="prep-name" className="block text-sm font-medium text-stone-700 mb-1.5">
+              Preparation name
+            </label>
+            <input
+              id="prep-name"
+              type="text"
+              required
+              value={prepForm.name}
+              onChange={(e) => setPrepForm((f) => ({ ...f, name: e.target.value }))}
+              placeholder='e.g., "Stew Base" or "Staff Lunch Batch"'
+              className="w-full min-h-[44px] px-3.5 py-2 text-sm bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="prep-yield-qty" className="block text-sm font-medium text-stone-700 mb-1.5">
+                Yield quantity
+              </label>
+              <input
+                id="prep-yield-qty"
+                type="text"
+                inputMode="decimal"
+                required
+                value={prepForm.yield_qty}
+                onChange={(e) => setPrepForm((f) => ({ ...f, yield_qty: e.target.value }))}
+                placeholder="e.g., 35 or 5000"
+                className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="prep-yield-unit" className="block text-sm font-medium text-stone-700 mb-1.5">
+                Yield unit
+              </label>
+              <select
+                id="prep-yield-unit"
+                value={prepForm.yield_unit}
+                onChange={(e) =>
+                  setPrepForm((f) => ({ ...f, yield_unit: e.target.value as BaseUnit }))
+                }
+                className="w-full min-h-[44px] px-3 py-2 text-sm font-mono bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
+              >
+                {BASE_UNITS.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-stone-500 mt-1">
+                pcs can mean portions
+              </p>
+            </div>
+          </div>
+
+          <p className="text-xs text-stone-500 bg-stone-50 border border-stone-200 rounded-lg px-3 py-2">
+            Example: <span className="font-medium text-stone-700">Staff Lunch Batch</span> makes <span className="font-mono">35 pcs</span>
+          </p>
+
+          <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={() => setPrepModalOpen(false)}
+              className="min-h-[44px] px-4 py-2 text-sm font-medium rounded-lg border border-stone-300 bg-white text-stone-700 hover:bg-stone-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingPrep}
+              className="min-h-[44px] px-5 py-2 text-sm font-semibold rounded-lg bg-emerald-800 text-white hover:bg-emerald-900 disabled:opacity-60"
+            >
+              {savingPrep ? 'Saving...' : editingPrep ? 'Save preparation' : 'Create preparation'}
+            </button>
+          </div>
+        </form>
+      </SheetModal>
+
+      {/* Confirm Preparation Deactivate / Reactivate */}
+      <SheetModal
+        open={confirmPrepToggle !== null}
+        onClose={() => setConfirmPrepToggle(null)}
+        title={confirmPrepToggle?.active ? 'Deactivate preparation?' : 'Reactivate preparation?'}
+      >
+        {confirmPrepToggle && (
+          <div className="space-y-4">
+            <p className="text-sm text-stone-700">
+              {confirmPrepToggle.active
+                ? `Hide "${confirmPrepToggle.name}" from active preparations? Preparations used in a dish or another preparation cannot be deactivated.`
+                : `Restore "${confirmPrepToggle.name}" so it can be used in recipes?`}
+            </p>
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmPrepToggle(null)}
+                className="min-h-[44px] px-4 py-2 text-sm font-medium rounded-lg border border-stone-300 bg-white text-stone-700 hover:bg-stone-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={togglingState}
+                onClick={() => void handleConfirmTogglePrep()}
+                className="min-h-[44px] px-5 py-2 text-sm font-semibold rounded-lg bg-stone-900 text-white hover:bg-stone-800 disabled:opacity-60"
+              >
+                {togglingState
+                  ? 'Updating...'
+                  : confirmPrepToggle.active
+                    ? 'Deactivate'
+                    : 'Reactivate'}
+              </button>
+            </div>
+          </div>
+        )}
       </SheetModal>
     </div>
   );

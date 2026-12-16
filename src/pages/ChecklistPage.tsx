@@ -10,13 +10,15 @@ import { useNavigate } from 'react-router-dom';
 import { EmptyState, ErrorBanner, LoadingRows } from '../components/StateViews';
 import { useAuth } from '../lib/auth';
 import { toFriendlyError } from '../lib/errors';
+import { formatPercent } from '../lib/format';
 import { getSupabaseClient } from '../lib/supabase';
-import type { CompletenessCheckResult } from '../lib/types';
+import type { CompletenessCheckResult, CompletenessRecipeRef } from '../lib/types';
 
 export function ChecklistPage() {
   const { organizationId, can } = useAuth();
   const navigate = useNavigate();
 
+  const canViewCosts = can('costs.view');
   const [result, setResult] = useState<CompletenessCheckResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -88,8 +90,22 @@ export function ChecklistPage() {
     if (hasKey('ad_hoc_dishes')) {
       total += result.ad_hoc_dishes.length;
     }
-    if (hasKey('ingredients_missing_cost') && result.ingredients_missing_cost) {
+    if (canViewCosts && hasKey('ingredients_missing_cost') && result.ingredients_missing_cost) {
       total += result.ingredients_missing_cost.length;
+    }
+    if (
+      canViewCosts &&
+      hasKey('dishes_below_target_margin') &&
+      result.dishes_below_target_margin
+    ) {
+      total += result.dishes_below_target_margin.length;
+    }
+    if (
+      canViewCosts &&
+      hasKey('dishes_cost_incomplete') &&
+      result.dishes_cost_incomplete
+    ) {
+      total += result.dishes_cost_incomplete.length;
     }
     return total;
   };
@@ -107,13 +123,27 @@ export function ChecklistPage() {
     }
   };
 
+  const openRecipeRef = (row: CompletenessRecipeRef) => {
+    if (row.kind === 'preparation' || !row.menu_item_id) {
+      navigate(`/recipes/prep/${encodeURIComponent(row.recipe_id)}`);
+      return;
+    }
+    openDishInMenu(row.menu_item_id);
+  };
+
   const openIngredientInItems = (itemId: string) => {
     if (!itemId) return;
     if (canOpenItems) {
       navigate(`/ingredients?item=${encodeURIComponent(itemId)}`);
-    } else if (can('costs.view')) {
+    } else if (canViewCosts) {
       navigate('/costs');
     }
+  };
+
+  const formatRecipeRefDetail = (row: CompletenessRecipeRef): string | undefined => {
+    if (row.kind === 'preparation' || !row.menu_item_id) return 'Preparation';
+    if (row.kind === 'combo') return 'Platter';
+    return undefined;
   };
 
   return (
@@ -245,7 +275,8 @@ export function ChecklistPage() {
                 <ChecklistRow
                   key={row.version_id}
                   label={row.name}
-                  onOpen={() => openDishInMenu(row.menu_item_id)}
+                  detail={formatRecipeRefDetail(row)}
+                  onOpen={() => openRecipeRef(row)}
                 />
               ))}
             </ChecklistSection>
@@ -261,7 +292,8 @@ export function ChecklistPage() {
                 <ChecklistRow
                   key={row.version_id}
                   label={row.name}
-                  onOpen={() => openDishInMenu(row.menu_item_id)}
+                  detail={formatRecipeRefDetail(row)}
+                  onOpen={() => openRecipeRef(row)}
                 />
               ))}
             </ChecklistSection>
@@ -284,20 +316,64 @@ export function ChecklistPage() {
           )}
 
           {/* Ingredients missing a cost (only present if user has costs.view) */}
-          {hasKey('ingredients_missing_cost') && result.ingredients_missing_cost && (
-            <ChecklistSection
-              title="Ingredients missing a cost"
-              count={result.ingredients_missing_cost.length}
-            >
-              {result.ingredients_missing_cost.map((row) => (
-                <ChecklistRow
-                  key={row.id}
-                  label={row.name}
-                  onOpen={() => openIngredientInItems(row.id)}
-                />
-              ))}
-            </ChecklistSection>
-          )}
+          {canViewCosts &&
+            hasKey('ingredients_missing_cost') &&
+            result.ingredients_missing_cost && (
+              <ChecklistSection
+                title="Ingredients missing a cost"
+                count={result.ingredients_missing_cost.length}
+              >
+                {result.ingredients_missing_cost.map((row) => (
+                  <ChecklistRow
+                    key={row.id}
+                    label={row.name}
+                    onOpen={() => openIngredientInItems(row.id)}
+                  />
+                ))}
+              </ChecklistSection>
+            )}
+
+          {/* Dishes below target margin (only present if user has costs.view) */}
+          {canViewCosts &&
+            hasKey('dishes_below_target_margin') &&
+            result.dishes_below_target_margin && (
+              <ChecklistSection
+                title="Dishes below target margin"
+                count={result.dishes_below_target_margin.length}
+              >
+                {result.dishes_below_target_margin.map((row) => (
+                  <ChecklistRow
+                    key={row.id}
+                    label={row.name}
+                    detail={`${formatPercent(row.margin_pct)} vs ${formatPercent(row.target_margin_pct)} target`}
+                    onOpen={() => openDishInMenu(row.id)}
+                  />
+                ))}
+              </ChecklistSection>
+            )}
+
+          {/* Dishes with incomplete costs (only present if user has costs.view) */}
+          {canViewCosts &&
+            hasKey('dishes_cost_incomplete') &&
+            result.dishes_cost_incomplete && (
+              <ChecklistSection
+                title="Dishes with incomplete costs"
+                count={result.dishes_cost_incomplete.length}
+              >
+                {result.dishes_cost_incomplete.map((row) => (
+                  <ChecklistRow
+                    key={row.id}
+                    label={row.name}
+                    detail={
+                      row.missing.length > 0
+                        ? `Missing: ${row.missing.join(', ')}`
+                        : 'Incomplete cost'
+                    }
+                    onOpen={() => openDishInMenu(row.id)}
+                  />
+                ))}
+              </ChecklistSection>
+            )}
         </div>
       )}
     </div>

@@ -7,6 +7,7 @@ import {
   Package,
   Printer,
   Settings,
+  Upload,
   UtensilsCrossed,
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type ComponentType, type ReactNode } from 'react';
@@ -105,8 +106,15 @@ export function AppShell({ children }: { children: ReactNode }) {
       visible: can('export.kitchen'),
     },
     {
+      to: '/import',
+      label: 'Import',
+      mobileLabel: 'Import',
+      icon: Upload,
+      visible: can('import.run'),
+    },
+    {
       to: '/costs',
-      label: 'Costs',
+      label: 'Costs & Margins',
       mobileLabel: 'Costs',
       icon: Coins,
       visible: can('costs.view'),

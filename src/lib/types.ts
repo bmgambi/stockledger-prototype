@@ -32,6 +32,55 @@ export type ExportType =
 
 export type ExportFormat = 'pdf' | 'csv';
 
+export type ImportType = 'ingredients' | 'dishes_recipes';
+
+export type ImportJobStatus = 'validated' | 'failed' | 'committed';
+
+export interface ImportValidationError {
+  row: number;
+  column: string;
+  message: string;
+}
+
+export interface IngredientsImportSummary {
+  ingredients: number;
+  pack_sizes: number;
+}
+
+export interface DishesImportSummary {
+  dishes: number;
+  recipe_lines: number;
+  new_categories: string[];
+}
+
+export interface ValidateImportResponse {
+  job_id: string;
+  status: 'validated' | 'failed';
+  row_count: number;
+  error_count: number;
+  truncated?: boolean;
+  errors: ImportValidationError[];
+  summary?: IngredientsImportSummary | DishesImportSummary | null;
+}
+
+export interface CommitImportResponse {
+  ingredients?: number;
+  pack_sizes?: number;
+  dishes?: number;
+  recipe_lines?: number;
+  new_categories?: number | string[];
+}
+
+export interface ImportJobRow {
+  id: string;
+  import_type: ImportType;
+  status: ImportJobStatus;
+  row_count: number;
+  error_count: number;
+  created_at: string;
+  committed_at: string | null;
+}
+
 export interface MembershipRow {
   organization_id: string;
   role: RoleName;
@@ -46,7 +95,10 @@ export interface OrgSettings {
   business_name: string;
   currency_code: string;
   timezone: string;
+  required_margin_pct?: number | null;
+  price_rounding?: number | null;
   business_day_cutoff_hour: number;
+  require_mfa_for_admins?: boolean;
 }
 
 export interface ItemRow {
@@ -92,12 +144,17 @@ export interface MenuItemViewRow {
   current_price: number | null;
 }
 
+export type RecipeKind = 'dish' | 'preparation' | 'combo';
+
 export interface RecipeRow {
   id: string;
   organization_id: string;
-  kind: 'dish';
-  menu_item_id: string;
+  kind: RecipeKind;
+  menu_item_id: string | null;
   name: string;
+  yield_qty: number | null;
+  yield_unit: BaseUnit | null;
+  active: boolean;
 }
 
 export type RecipeVersionStatus =
@@ -118,28 +175,103 @@ export interface RecipeVersionRow {
   created_at: string;
 }
 
+export type RecipeLineType = 'ingredient' | 'preparation' | 'component_dish';
+
 export interface RecipeLineRow {
   id: string;
   recipe_version_id: string;
   line_no: number;
-  line_type: 'ingredient';
-  item_id: string;
+  line_type: RecipeLineType;
+  item_id: string | null;
+  preparation_recipe_id: string | null;
+  component_menu_item_id: string | null;
   quantity_base: number;
   notes: string | null;
 }
 
-export interface RecipeLineInput {
-  line_type: 'ingredient';
-  item_id: string;
-  quantity_base: number;
-  notes: string | null;
-}
+export type RecipeLineInput =
+  | {
+      line_type: 'ingredient';
+      item_id: string;
+      quantity_base: number;
+      notes: string | null;
+    }
+  | {
+      line_type: 'preparation';
+      preparation_recipe_id: string;
+      quantity_base: number;
+      notes: string | null;
+    }
+  | {
+      line_type: 'component_dish';
+      component_menu_item_id: string;
+      quantity_base: number;
+      notes: string | null;
+    };
 
 export interface ItemCostRow {
   item_id: string;
   unit_cost_base: number;
   usable_cost_base: number;
   effective_from: string;
+}
+
+export interface RecipeCostingLine {
+  line_no: number;
+  line_type: RecipeLineType;
+  name: string;
+  quantity_base: number;
+  unit: string;
+  line_cost: number | null;
+}
+
+export interface RecipeCostingResult {
+  version_id: string;
+  recipe_id: string;
+  kind: RecipeKind;
+  name: string;
+  status: RecipeVersionStatus;
+  complete: boolean;
+  missing: string[];
+  lines: RecipeCostingLine[];
+  total_cost: number | null;
+  yield_qty?: number | null;
+  yield_unit?: BaseUnit | null;
+  cost_per_yield_unit?: number | null;
+  price?: number | null;
+  margin_pct?: number | null;
+  target_margin_pct?: number | null;
+  below_target?: boolean | null;
+  suggested_price?: number | null;
+}
+
+export interface MarginReportDish {
+  menu_item_id: string;
+  name: string;
+  kind: 'dish' | 'combo';
+  version_id: string;
+  complete: boolean;
+  missing: string[];
+  total_cost: number | null;
+  price: number | null;
+  margin_pct: number | null;
+  target_margin_pct: number | null;
+  below_target: boolean | null;
+  suggested_price: number | null;
+}
+
+export interface MarginReportResult {
+  generated_at: string;
+  dishes: MarginReportDish[];
+}
+
+export interface MarginOverrideRow {
+  id: string;
+  organization_id: string;
+  menu_item_id: string | null;
+  category_id: string | null;
+  required_margin_pct: number;
+  updated_at?: string;
 }
 
 export interface CompletenessNamedRef {
@@ -156,8 +288,22 @@ export interface CompletenessDuplicateDish {
 export interface CompletenessRecipeRef {
   version_id: string;
   recipe_id: string;
-  menu_item_id: string;
+  menu_item_id: string | null;
+  kind?: RecipeKind;
   name: string;
+}
+
+export interface CompletenessBelowMarginRef {
+  id: string;
+  name: string;
+  margin_pct: number;
+  target_margin_pct: number;
+}
+
+export interface CompletenessCostIncompleteRef {
+  id: string;
+  name: string;
+  missing: string[];
 }
 
 export interface CompletenessCheckResult {
@@ -169,4 +315,6 @@ export interface CompletenessCheckResult {
   recipes_in_draft?: CompletenessRecipeRef[];
   recipes_pending_approval?: CompletenessRecipeRef[];
   ingredients_missing_cost?: CompletenessNamedRef[];
+  dishes_below_target_margin?: CompletenessBelowMarginRef[];
+  dishes_cost_incomplete?: CompletenessCostIncompleteRef[];
 }
