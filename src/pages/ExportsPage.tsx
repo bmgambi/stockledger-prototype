@@ -57,6 +57,10 @@ export function ExportsPage() {
   const [includeDishesWithoutRecipes, setIncludeDishesWithoutRecipes] = useState(true);
   const [includeUnapprovedDrafts, setIncludeUnapprovedDrafts] = useState(false);
 
+  // Recipe Breakdown (CSV) options
+  const [recipeCsvFormat, setRecipeCsvFormat] = useState<'readable' | 'flat'>('readable');
+  const [blankRowBetweenDishes, setBlankRowBetweenDishes] = useState(true);
+
   // Active logged print document preview
   const [activePrintView, setActivePrintView] = useState<ActivePrintView>('none');
   const [generatedAtIso, setGeneratedAtIso] = useState<string>(() => new Date().toISOString());
@@ -400,22 +404,8 @@ export function ExportsPage() {
     setExportSuccess(null);
     setBusyExport('recipe_breakdown_csv');
     try {
-      const ok = await logKitchenExport('recipe_breakdown_csv', 'approved_recipes', 'csv');
+      const ok = await logKitchenExport('recipe_breakdown_csv', recipeCsvFormat, 'csv');
       if (!ok) return;
-
-      const headers = [
-        'Category',
-        'Kind',
-        'Dish',
-        'POS code',
-        'Portion',
-        'Version',
-        'Line type',
-        'Ingredient',
-        'Quantity',
-        'Unit',
-        'Note',
-      ];
 
       const sortedDishes = dishes
         .filter((d) => {
@@ -441,109 +431,232 @@ export function ExportsPage() {
         .filter((r) => r.kind === 'preparation' && r.active && approvedVersionByRecipeId.has(r.id))
         .sort((a, b) => a.name.localeCompare(b.name));
 
-      const formatCsvLines = (
-        categoryName: string,
-        kind: string,
-        recipeName: string,
-        posCode: string,
-        portionLabel: string,
-        versionNo: number,
-        lines: RecipeLineRow[],
-      ) => {
-        const result: string[] = [];
-        for (const line of lines) {
-          let itemName = 'Unknown ingredient';
-          let unitName = '';
+      const resolveLineFields = (line: RecipeLineRow) => {
+        let itemName = 'Unknown ingredient';
+        let unitName = '';
 
-          if (line.line_type === 'preparation') {
-            const prep = line.preparation_recipe_id
-              ? prepById.get(line.preparation_recipe_id)
-              : undefined;
-            itemName = prep?.name ?? 'Unknown preparation';
-            unitName = prep?.yield_unit ?? '';
-          } else if (line.line_type === 'component_dish') {
-            const compDish = line.component_menu_item_id
-              ? dishById.get(line.component_menu_item_id)
-              : undefined;
-            itemName = compDish?.name ?? 'Unknown dish';
-            unitName = 'portion';
-          } else {
-            const ing = line.item_id ? itemById.get(line.item_id) : undefined;
-            itemName = ing?.name ?? 'Unknown ingredient';
-            unitName = ing?.base_unit ?? '';
-          }
-
-          const rawQty =
-            line.quantity_base === null || line.quantity_base === undefined
-              ? ''
-              : String(line.quantity_base);
-
-          result.push(
-            [
-              categoryName,
-              kind,
-              recipeName,
-              posCode,
-              portionLabel,
-              String(versionNo),
-              line.line_type,
-              itemName,
-              rawQty,
-              unitName,
-              line.notes ?? '',
-            ]
-              .map((cell) => escapeCsvCell(String(cell)))
-              .join(','),
-          );
+        if (line.line_type === 'preparation') {
+          const prep = line.preparation_recipe_id
+            ? prepById.get(line.preparation_recipe_id)
+            : undefined;
+          itemName = prep?.name ?? 'Unknown preparation';
+          unitName = prep?.yield_unit ?? '';
+        } else if (line.line_type === 'component_dish') {
+          const compDish = line.component_menu_item_id
+            ? dishById.get(line.component_menu_item_id)
+            : undefined;
+          itemName = compDish?.name ?? 'Unknown dish';
+          unitName = 'portion';
+        } else {
+          const ing = line.item_id ? itemById.get(line.item_id) : undefined;
+          itemName = ing?.name ?? 'Unknown ingredient';
+          unitName = ing?.base_unit ?? '';
         }
-        return result;
+
+        const rawQty =
+          line.quantity_base === null || line.quantity_base === undefined
+            ? ''
+            : String(line.quantity_base);
+
+        return {
+          lineType: line.line_type,
+          itemName,
+          rawQty,
+          unitName,
+          notes: line.notes ?? '',
+        };
       };
 
+      let headers: string[] = [];
       const rows: string[] = [];
-      for (const dish of sortedDishes) {
-        const rec = recipeByMenuId.get(dish.id);
-        if (!rec) continue;
-        const approvedVer = approvedVersionByRecipeId.get(rec.id);
-        if (!approvedVer) continue;
 
-        const lines = linesByVersionId.get(approvedVer.id) ?? [];
-        const categoryName = dish.category_id
-          ? categoryById.get(dish.category_id)?.name ?? 'Uncategorized'
-          : 'Uncategorized';
+      if (recipeCsvFormat === 'flat') {
+        headers = [
+          'Category',
+          'Kind',
+          'Dish',
+          'POS code',
+          'Portion',
+          'Version',
+          'Line type',
+          'Ingredient',
+          'Quantity',
+          'Unit',
+          'Note',
+        ];
 
-        rows.push(
-          ...formatCsvLines(
+        const formatFlatLines = (
+          categoryName: string,
+          kind: string,
+          recipeName: string,
+          posCode: string,
+          portionLabel: string,
+          versionNo: number,
+          lines: RecipeLineRow[],
+        ) => {
+          const result: string[] = [];
+          for (const line of lines) {
+            const resolved = resolveLineFields(line);
+            result.push(
+              [
+                categoryName,
+                kind,
+                recipeName,
+                posCode,
+                portionLabel,
+                String(versionNo),
+                resolved.lineType,
+                resolved.itemName,
+                resolved.rawQty,
+                resolved.unitName,
+                resolved.notes,
+              ]
+                .map((cell) => escapeCsvCell(String(cell)))
+                .join(','),
+            );
+          }
+          return result;
+        };
+
+        for (const dish of sortedDishes) {
+          const rec = recipeByMenuId.get(dish.id);
+          if (!rec) continue;
+          const approvedVer = approvedVersionByRecipeId.get(rec.id);
+          if (!approvedVer) continue;
+
+          const lines = linesByVersionId.get(approvedVer.id) ?? [];
+          const categoryName = dish.category_id
+            ? categoryById.get(dish.category_id)?.name ?? 'Uncategorized'
+            : 'Uncategorized';
+
+          rows.push(
+            ...formatFlatLines(
+              categoryName,
+              rec.kind,
+              dish.name,
+              dish.pos_code ?? '',
+              dish.portion_label ?? '',
+              approvedVer.version_no,
+              lines,
+            ),
+          );
+        }
+
+        for (const prep of sortedPreparations) {
+          const approvedVer = approvedVersionByRecipeId.get(prep.id);
+          if (!approvedVer) continue;
+          const lines = linesByVersionId.get(approvedVer.id) ?? [];
+          const portion =
+            prep.yield_qty !== null && prep.yield_qty !== undefined && prep.yield_unit
+              ? `${prep.yield_qty} ${prep.yield_unit}`
+              : '';
+
+          rows.push(
+            ...formatFlatLines(
+              'Preparation',
+              'preparation',
+              prep.name,
+              '',
+              portion,
+              approvedVer.version_no,
+              lines,
+            ),
+          );
+        }
+      } else {
+        const exportedRecipes: Array<{
+          categoryName: string;
+          kind: string;
+          name: string;
+          posCode: string;
+          portion: string;
+          lines: RecipeLineRow[];
+        }> = [];
+
+        for (const dish of sortedDishes) {
+          const rec = recipeByMenuId.get(dish.id);
+          if (!rec) continue;
+          const approvedVer = approvedVersionByRecipeId.get(rec.id);
+          if (!approvedVer) continue;
+          const lines = linesByVersionId.get(approvedVer.id) ?? [];
+          if (lines.length === 0) continue;
+
+          const categoryName = dish.category_id
+            ? categoryById.get(dish.category_id)?.name ?? 'Uncategorized'
+            : 'Uncategorized';
+
+          exportedRecipes.push({
             categoryName,
-            rec.kind,
-            dish.name,
-            dish.pos_code ?? '',
-            dish.portion_label ?? '',
-            approvedVer.version_no,
+            kind: rec.kind,
+            name: dish.name,
+            posCode: dish.pos_code ?? '',
+            portion: dish.portion_label ?? '',
             lines,
-          ),
-        );
-      }
+          });
+        }
 
-      for (const prep of sortedPreparations) {
-        const approvedVer = approvedVersionByRecipeId.get(prep.id);
-        if (!approvedVer) continue;
-        const lines = linesByVersionId.get(approvedVer.id) ?? [];
-        const portion =
-          prep.yield_qty !== null && prep.yield_qty !== undefined && prep.yield_unit
-            ? `${prep.yield_qty} ${prep.yield_unit}`
-            : '';
+        for (const prep of sortedPreparations) {
+          const approvedVer = approvedVersionByRecipeId.get(prep.id);
+          if (!approvedVer) continue;
+          const lines = linesByVersionId.get(approvedVer.id) ?? [];
+          if (lines.length === 0) continue;
 
-        rows.push(
-          ...formatCsvLines(
-            'Preparation',
-            'preparation',
-            prep.name,
-            '',
+          const portion =
+            prep.yield_qty !== null && prep.yield_qty !== undefined && prep.yield_unit
+              ? `${prep.yield_qty} ${prep.yield_unit}`
+              : '';
+
+          exportedRecipes.push({
+            categoryName: '(Preparations)',
+            kind: 'preparation',
+            name: prep.name,
+            posCode: '',
             portion,
-            approvedVer.version_no,
             lines,
-          ),
+          });
+        }
+
+        const includeKindColumn = exportedRecipes.some((r) => r.kind !== 'dish');
+        const includeLineTypeColumn = exportedRecipes.some((r) =>
+          r.lines.some((l) => l.line_type !== 'ingredient'),
         );
+
+        headers = ['Category', 'Dish'];
+        if (includeKindColumn) headers.push('Kind');
+        headers.push('POS code', 'Portion');
+        if (includeLineTypeColumn) headers.push('Line type');
+        headers.push('Ingredient', 'Quantity', 'Unit', 'Note');
+
+        let lastCategory: string | null = null;
+        exportedRecipes.forEach((entry, recipeIdx) => {
+          if (blankRowBetweenDishes && recipeIdx > 0) {
+            rows.push('');
+          }
+
+          entry.lines.forEach((line, lineIdx) => {
+            const resolved = resolveLineFields(line);
+            const isFirstLine = lineIdx === 0;
+            const showCategory = isFirstLine && entry.categoryName !== lastCategory;
+            if (isFirstLine) {
+              lastCategory = entry.categoryName;
+            }
+
+            const cells: string[] = [
+              showCategory ? entry.categoryName : '',
+              isFirstLine ? entry.name : '',
+            ];
+            if (includeKindColumn) {
+              cells.push(isFirstLine ? entry.kind : '');
+            }
+            cells.push(isFirstLine ? entry.posCode : '', isFirstLine ? entry.portion : '');
+            if (includeLineTypeColumn) {
+              cells.push(resolved.lineType);
+            }
+            cells.push(resolved.itemName, resolved.rawQty, resolved.unitName, resolved.notes);
+
+            rows.push(cells.map((cell) => escapeCsvCell(String(cell))).join(','));
+          });
+        });
       }
 
       const csvContent = `\uFEFF${[headers.map(escapeCsvCell).join(','), ...rows].join('\r\n')}`;
@@ -551,8 +664,9 @@ export function ExportsPage() {
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       const dateStamp = new Date().toISOString().slice(0, 10);
+      const suffix = recipeCsvFormat === 'flat' ? '-flat' : '';
       link.href = url;
-      link.download = `recipe-breakdown-${dateStamp}.csv`;
+      link.download = `recipe-breakdown-${dateStamp}${suffix}.csv`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
@@ -677,17 +791,62 @@ export function ExportsPage() {
 
             {/* 2. Recipe Breakdown (CSV) */}
             <section className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col justify-between gap-4">
-              <div>
-                <h2 className="text-base font-semibold text-stone-900">
-                  Recipe Breakdown (CSV)
-                </h2>
-                <p className="text-sm text-stone-500 mt-1 leading-relaxed">
-                  Approved dish, platter, and preparation recipes with one row per recipe line, exact stored quantities, units, and notes. UTF-8 with BOM.
-                </p>
-                <p className="text-xs font-mono text-stone-500 mt-3 flex items-center gap-1.5">
-                  <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{totalApprovedRecipeCount} approved recipes · CSV</span>
-                </p>
+              <div className="space-y-3">
+                <div>
+                  <h2 className="text-base font-semibold text-stone-900">
+                    Recipe Breakdown (CSV)
+                  </h2>
+                  <p className="text-sm text-stone-500 mt-1 leading-relaxed">
+                    Approved dish, platter, and preparation recipes with exact stored quantities, units, and notes. UTF-8 with BOM.
+                  </p>
+                  <p className="text-xs font-mono text-stone-500 mt-2 flex items-center gap-1.5">
+                    <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{totalApprovedRecipeCount} approved recipes · CSV</span>
+                  </p>
+                </div>
+
+                <fieldset className="space-y-1.5 pt-1">
+                  <legend className="text-xs font-semibold text-stone-700">Format</legend>
+                  <label className="min-h-[36px] flex items-center gap-2.5 cursor-pointer select-none">
+                    <input
+                      type="radio"
+                      name="recipe-breakdown-format"
+                      value="readable"
+                      checked={recipeCsvFormat === 'readable'}
+                      onChange={() => setRecipeCsvFormat('readable')}
+                      className="w-4 h-4 border-stone-300 text-emerald-800 focus:ring-emerald-800"
+                    />
+                    <span className="text-sm text-stone-800 font-medium">Readable</span>
+                  </label>
+                  <label className="min-h-[36px] flex items-center gap-2.5 cursor-pointer select-none">
+                    <input
+                      type="radio"
+                      name="recipe-breakdown-format"
+                      value="flat"
+                      checked={recipeCsvFormat === 'flat'}
+                      onChange={() => setRecipeCsvFormat('flat')}
+                      className="w-4 h-4 border-stone-300 text-emerald-800 focus:ring-emerald-800"
+                    />
+                    <span className="text-sm text-stone-800">
+                      Flat (for filtering and analysis)
+                    </span>
+                  </label>
+                  <p className="text-xs text-stone-500 pt-0.5">
+                    Readable is easiest to read. Choose Flat if you want to filter or sort in Excel.
+                  </p>
+                </fieldset>
+
+                {recipeCsvFormat === 'readable' && (
+                  <label className="min-h-[40px] flex items-center gap-2.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={blankRowBetweenDishes}
+                      onChange={(e) => setBlankRowBetweenDishes(e.target.checked)}
+                      className="w-4 h-4 rounded border-stone-300 text-emerald-800 focus:ring-emerald-800"
+                    />
+                    <span className="text-sm text-stone-700">Blank row between dishes</span>
+                  </label>
+                )}
               </div>
 
               <button
