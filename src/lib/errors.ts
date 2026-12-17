@@ -285,6 +285,29 @@ export function toFriendlyError(err: unknown, fallback?: string): string {
     return 'Password must be 10 to 72 characters.';
   }
 
+  // MFA errors
+  if (message.includes('authenticator code')) {
+    return 'Confirm your sign-in code first, then try again.';
+  }
+
+  if (
+    message.includes('invalid totp') ||
+    message.includes('mfa_verification_failed') ||
+    message.includes('invalid mfa') ||
+    (message.includes('totp') && message.includes('invalid')) ||
+    (message.includes('code') && (message.includes('invalid') || message.includes('expired')))
+  ) {
+    return 'That code is wrong or has expired. Try the new code.';
+  }
+
+  if (message.includes('aal2') || message.includes('assurance level')) {
+    return 'Verify with your 6-digit authenticator code first.';
+  }
+
+  if (errorObj.status === 429 || message.includes('too many requests') || message.includes('rate limit')) {
+    return 'Too many attempts. Wait a moment and try again.';
+  }
+
   // Unexpected error: log raw error message only (never raw objects that might carry sensitive fields)
   console.warn('[StockLedger Kitchen]', rawMessage || 'Unexpected error');
   return fallback ?? 'Something went wrong. Please try again.';
@@ -377,6 +400,10 @@ export function toFriendlySettingsError(err: unknown): string {
     .filter(Boolean)
     .join(' ');
   const message = rawMessage.toLowerCase();
+
+  if (message.includes('authenticator code')) {
+    return 'Confirm your sign-in code first, then try again.';
+  }
 
   if (message.includes('unknown timezone')) {
     return 'Choose a time zone from the list.';

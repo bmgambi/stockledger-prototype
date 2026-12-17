@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
 import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen';
+import { MfaGateScreen } from './components/MfaGateScreen';
 import { NoMembershipScreen } from './components/NoMembershipScreen';
 import { NotConfiguredScreen } from './components/NotConfiguredScreen';
 import { EmptyState, ErrorBanner, LoadingRows } from './components/StateViews';
@@ -20,6 +21,7 @@ import { MenuPage } from './pages/MenuPage';
 import { RecipeEditorPage } from './pages/RecipeEditorPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { TeamPage } from './pages/TeamPage';
+import { TwoFactorPage } from './pages/TwoFactorPage';
 
 function PermissionGate({
   allowed,
@@ -152,6 +154,7 @@ function AuthenticatedRoutes() {
             can('audit.view') ? <AuditPage /> : <Navigate to={defaultRoute} replace />
           }
         />
+        <Route path="/two-step" element={<TwoFactorPage />} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to={defaultRoute} replace />} />
       </Routes>
@@ -160,7 +163,8 @@ function AuthenticatedRoutes() {
 }
 
 function AppContent() {
-  const { status, authError, mustChangePassword, reloadMembership, signOut } = useAuth();
+  const { status, authError, mustChangePassword, mfaGateMode, reloadMembership, signOut } =
+    useAuth();
   const [showMigrationNote, setShowMigrationNote] = useState(true);
 
   // Clear any legacy local-mode test data from browser storage on first load
@@ -223,28 +227,6 @@ function AppContent() {
     );
   }
 
-  if (mustChangePassword) {
-    return (
-      <div className="min-h-screen bg-[#F8F8F7] flex flex-col">
-        {migrationBanner}
-        <div className="flex-1">
-          <ForcePasswordChangeScreen />
-        </div>
-      </div>
-    );
-  }
-
-  if (status === 'no_membership') {
-    return (
-      <div className="min-h-screen bg-[#F8F8F7] flex flex-col">
-        {migrationBanner}
-        <div className="flex-1">
-          <NoMembershipScreen />
-        </div>
-      </div>
-    );
-  }
-
   if (status === 'error') {
     return (
       <div className="min-h-screen bg-[#F8F8F7] flex flex-col">
@@ -264,6 +246,39 @@ function AppContent() {
             </button>
           </div>
         </main>
+      </div>
+    );
+  }
+
+  if (mustChangePassword) {
+    return (
+      <div className="min-h-screen bg-[#F8F8F7] flex flex-col">
+        {migrationBanner}
+        <div className="flex-1">
+          <ForcePasswordChangeScreen />
+        </div>
+      </div>
+    );
+  }
+
+  if (mfaGateMode !== 'none') {
+    return (
+      <div className="min-h-screen bg-[#F8F8F7] flex flex-col">
+        {migrationBanner}
+        <div className="flex-1">
+          <MfaGateScreen />
+        </div>
+      </div>
+    );
+  }
+
+  if (status === 'no_membership') {
+    return (
+      <div className="min-h-screen bg-[#F8F8F7] flex flex-col">
+        {migrationBanner}
+        <div className="flex-1">
+          <NoMembershipScreen />
+        </div>
       </div>
     );
   }

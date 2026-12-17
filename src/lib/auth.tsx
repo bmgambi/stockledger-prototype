@@ -1,3 +1,4 @@
+import type { AuthenticatorAssuranceLevels, Factor } from '@supabase/supabase-js';
 import {
   createContext,
   useCallback,
@@ -27,6 +28,8 @@ export type AuthStatus =
   | 'ready'
   | 'error';
 
+export type MfaGateMode = 'none' | 'verify' | 'enroll';
+
 interface AuthContextValue {
   status: AuthStatus;
   userId: string | null;
@@ -38,12 +41,19 @@ interface AuthContextValue {
   authError: string | null;
   idleLogoutNotice: string | null;
   mustChangePassword: boolean;
+  currentAal: AuthenticatorAssuranceLevels | null;
+  nextAal: AuthenticatorAssuranceLevels | null;
+  totpFactors: Factor[];
+  mfaGateMode: MfaGateMode;
+  mfaNotice: string | null;
   can: (permissionKey: string) => boolean;
   signIn: (email: string, password: string) => Promise<{ error: string | null }>;
   signOut: (reason?: string) => Promise<void>;
   completeRequiredPasswordChange: (newPassword: string) => Promise<{ error: string | null }>;
+  refreshMfaSessionAndReload: (notice?: string) => Promise<void>;
   reloadMembership: () => Promise<void>;
   clearIdleNotice: () => void;
+  clearMfaNotice: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -80,10 +90,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authError, setAuthError] = useState<string | null>(null);
   const [idleLogoutNotice, setIdleLogoutNotice] = useState<string | null>(null);
   const [mustChangePassword, setMustChangePassword] = useState<boolean>(false);
+  const [currentAal, setCurrentAal] = useState<AuthenticatorAssuranceLevels | null>(null);
+  const [nextAal, setNextAal] = useState<AuthenticatorAssuranceLevels | null>(null);
+  const [totpFactors, setTotpFactors] = useState<Factor[]>([]);
+  const [mfaGateMode, setMfaGateMode] = useState<MfaGateMode>('none');
+  const [mfaNotice, setMfaNotice] = useState<string | null>(null);
 
   const lastActivityRef = useRef<number>(Date.now());
   const mountedRef = useRef<boolean>(true);
   const loadPromiseRef = useRef<Promise<void> | null>(null);
+  const statusRef = useRef<AuthStatus>(status);
+  statusRef.current = status;
 
   const resetContextState = useCallback(() => {
     setUserId(null);
@@ -93,6 +110,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setOrgSettings(null);
     setPermissions(new Set());
     setMustChangePassword(false);
+    setCurrentAal(null);
+    setNextAal(null);
+    setTotpFactors([]);
+    setMfaGateMode('none');
+    setMfaNotice(null);
   }, []);
 
   const loadUserWorkspace = useCallback(async () => {
@@ -106,7 +128,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const run = async () => {
       const supabase = getSupabaseClient();
-      setStatus('loading');
+      if (statusRef.current !== 'ready') {
+        setStatus('loading');
+      }
       setAuthError(null);
 
       try {
@@ -156,21 +180,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const orgId = primaryMembership.organization_id;
         const memberRole = primaryMembership.role;
 
-        const [permResult, settingsResult] = await Promise.all([
-          supabase
-            .from('role_permissions')
-            .select('permission_key')
-            .eq('organization_id', orgId)
-            .eq('role', memberRole),
+        // At aal1, load only org settings (for require_mfa_for_admins), assurance level, and factors
+        const [settingsResult, aalResult, factorsResult] = await Promise.all([
           supabase.rpc('get_org_settings', { p_org: orgId }),
+          supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
+          supabase.auth.mfa.listFactors(),
         ]);
-
-        if (permResult.error) {
-          if (!mountedRef.current) return;
-          setAuthError(toFriendlyError(permResult.error, 'Unable to load role permissions.'));
-          setStatus('error');
-          return;
-        }
 
         if (settingsResult.error) {
           if (!mountedRef.current) return;
@@ -180,10 +195,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setStatus('error');
           return;
         }
-
-        const permSet = new Set<string>(
-          ((permResult.data ?? []) as RolePermissionRow[]).map((r) => r.permission_key),
-        );
 
         const rawSettings = settingsResult.data;
         const settingsRows = (
@@ -198,11 +209,51 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return;
         }
 
+        const resolvedCurrentAal = aalResult.data?.currentLevel ?? null;
+        const resolvedNextAal = aalResult.data?.nextLevel ?? null;
+        const verifiedTotp = (factorsResult.data?.totp ?? []) as Factor[];
+
+        const isAdminOrOwner = memberRole === 'owner' || memberRole === 'admin';
+        const requiresMfa = firstSettings.require_mfa_for_admins === true;
+
+        let resolvedGateMode: MfaGateMode = 'none';
+        if (resolvedCurrentAal !== 'aal2') {
+          if (resolvedNextAal === 'aal2') {
+            resolvedGateMode = verifiedTotp.length > 0 ? 'verify' : 'enroll';
+          } else if (isAdminOrOwner && requiresMfa) {
+            resolvedGateMode = 'enroll';
+          }
+        }
+
+        let permSet = new Set<string>();
+        if (resolvedGateMode === 'none') {
+          const permResult = await supabase
+            .from('role_permissions')
+            .select('permission_key')
+            .eq('organization_id', orgId)
+            .eq('role', memberRole);
+
+          if (permResult.error) {
+            if (!mountedRef.current) return;
+            setAuthError(toFriendlyError(permResult.error, 'Unable to load role permissions.'));
+            setStatus('error');
+            return;
+          }
+
+          permSet = new Set<string>(
+            ((permResult.data ?? []) as RolePermissionRow[]).map((r) => r.permission_key),
+          );
+        }
+
         if (!mountedRef.current) return;
         setOrganizationId(orgId);
         setRole(memberRole);
         setPermissions(permSet);
         setOrgSettings(firstSettings);
+        setCurrentAal(resolvedCurrentAal);
+        setNextAal(resolvedNextAal);
+        setTotpFactors(verifiedTotp);
+        setMfaGateMode(resolvedGateMode);
         lastActivityRef.current = Date.now();
         setStatus('ready');
       } catch (err) {
@@ -373,6 +424,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const refreshMfaSessionAndReload = useCallback(
+    async (notice?: string) => {
+      if (!isSupabaseConfigured) return;
+      const supabase = getSupabaseClient();
+      await supabase.auth.refreshSession();
+      await loadUserWorkspace();
+      if (notice && mountedRef.current) {
+        setMfaNotice(notice);
+      }
+    },
+    [loadUserWorkspace],
+  );
+
   const can = useCallback(
     (permissionKey: string): boolean => {
       return permissions.has(permissionKey);
@@ -382,6 +446,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const clearIdleNotice = useCallback(() => {
     setIdleLogoutNotice(null);
+  }, []);
+
+  const clearMfaNotice = useCallback(() => {
+    setMfaNotice(null);
   }, []);
 
   const value = useMemo<AuthContextValue>(
@@ -396,12 +464,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authError,
       idleLogoutNotice,
       mustChangePassword,
+      currentAal,
+      nextAal,
+      totpFactors,
+      mfaGateMode,
+      mfaNotice,
       can,
       signIn,
       signOut,
       completeRequiredPasswordChange,
+      refreshMfaSessionAndReload,
       reloadMembership: loadUserWorkspace,
       clearIdleNotice,
+      clearMfaNotice,
     }),
     [
       status,
@@ -414,12 +489,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authError,
       idleLogoutNotice,
       mustChangePassword,
+      currentAal,
+      nextAal,
+      totpFactors,
+      mfaGateMode,
+      mfaNotice,
       can,
       signIn,
       signOut,
       completeRequiredPasswordChange,
+      refreshMfaSessionAndReload,
       loadUserWorkspace,
       clearIdleNotice,
+      clearMfaNotice,
     ],
   );
 

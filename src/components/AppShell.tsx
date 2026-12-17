@@ -10,12 +10,13 @@ import {
   Package,
   Printer,
   Settings,
+  ShieldCheck,
   Upload,
   Users,
   UtensilsCrossed,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
-import { NavLink, useLocation } from 'react-router-dom';
+import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { PasswordChangeForm } from './PasswordChangeForm';
 import { SheetModal } from './SheetModal';
 import { SuccessBanner } from './StateViews';
@@ -33,14 +34,26 @@ interface NavItem {
 }
 
 export function AppShell({ children }: { children: ReactNode }) {
-  const { organizationId, orgSettings, email, role, can, signOut } = useAuth();
+  const {
+    organizationId,
+    orgSettings,
+    email,
+    role,
+    mfaNotice,
+    clearMfaNotice,
+    can,
+    signOut,
+  } = useAuth();
   const location = useLocation();
+  const navigate = useNavigate();
   const canApproveRecipes = can('recipes.approve');
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
-  const [passwordChangedNotice, setPasswordChangedNotice] = useState<string | null>(null);
+  const [accountNotice, setAccountNotice] = useState<string | null>(null);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const visibleBannerNotice = accountNotice || mfaNotice;
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -228,7 +241,23 @@ export function AppShell({ children }: { children: ReactNode }) {
                     role="menuitem"
                     onClick={() => {
                       setAccountMenuOpen(false);
-                      setPasswordChangedNotice(null);
+                      setAccountNotice(null);
+                      clearMfaNotice();
+                      navigate('/two-step');
+                    }}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-left text-sm text-stone-700 hover:bg-stone-50 flex items-center gap-2.5 whitespace-nowrap"
+                  >
+                    <ShieldCheck className="w-4 h-4 text-stone-500 shrink-0" aria-hidden="true" />
+                    <span>Two-step sign-in</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      setAccountNotice(null);
+                      clearMfaNotice();
                       setChangePasswordOpen(true);
                     }}
                     className="w-full min-h-[44px] px-3.5 py-2 text-left text-sm text-stone-700 hover:bg-stone-50 flex items-center gap-2.5 whitespace-nowrap"
@@ -305,9 +334,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         )}
 
         <main className="flex-1 min-w-0 px-3.5 sm:px-6 lg:px-8 py-5 sm:py-7 pb-24 lg:pb-10 print:p-0">
-          {passwordChangedNotice && (
+          {visibleBannerNotice && (
             <div className="mb-4 no-print">
-              <SuccessBanner message={passwordChangedNotice} />
+              <SuccessBanner message={visibleBannerNotice} />
             </div>
           )}
           {children}
@@ -325,7 +354,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           submitLabel="Update password"
           onSuccess={() => {
             setChangePasswordOpen(false);
-            setPasswordChangedNotice('Your password has been updated.');
+            setAccountNotice('Your password has been updated.');
           }}
           secondaryAction={
             <button

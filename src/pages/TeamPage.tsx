@@ -808,6 +808,9 @@ export function TeamPage() {
             <p className="text-xs text-stone-500 mt-1">
               Minimum 10 characters. You can edit this before creating the account.
             </p>
+            <p className="text-xs text-stone-600 mt-1.5">
+              Owners and admins will also be asked to set up an authenticator app at their first sign-in when two-step sign-in is required.
+            </p>
           </div>
 
           <div className="pt-2 flex flex-col-reverse sm:flex-row justify-end gap-2.5">
@@ -871,6 +874,9 @@ export function TeamPage() {
             <p className="text-xs text-stone-500 mt-1">
               Minimum 10 characters. They will be asked to choose a new password on next sign-in.
             </p>
+            <p className="text-xs text-stone-600 mt-1.5">
+              Owners and admins will also be asked to set up an authenticator app at their first sign-in when two-step sign-in is required.
+            </p>
           </div>
 
           <div className="pt-2 flex flex-col-reverse sm:flex-row justify-end gap-2.5">
@@ -924,6 +930,10 @@ export function TeamPage() {
                 </p>
               </div>
             </div>
+
+            <p className="text-xs text-stone-600 leading-relaxed">
+              Owners and admins will also be asked to set up an authenticator app at their first sign-in when two-step sign-in is required.
+            </p>
 
             <div className="flex flex-col-reverse sm:flex-row justify-between gap-2.5 pt-1">
               <button
