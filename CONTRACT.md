@@ -1,6 +1,6 @@
 # StockLedger — CONTRACT.md (Module 1: `menu_core`)
 
-Version: 1.4 · Status: Locked for Module 1 build
+Version: 1.6 · Status: Locked for Module 1 build
 This file is the single source of truth for table names, columns, permission keys and RPC signatures.
 **Rule for humans and AI tools:** if code and this file disagree, this file wins. To change anything here, edit this file first, in its own commit, then change the code.
 
@@ -174,7 +174,14 @@ Target margin for a dish = dish override, else its category override, else `org_
 ### 3.6 Import
 
 **import_jobs**
-`id`, `organization_id`, `import_type text`, `status text` (`validated`, `failed`, `committed`), `row_count int`, `error_count int`, `errors jsonb`, `payload jsonb`, `created_by`, `created_at`, `committed_at`
+`id`, `organization_id`, `import_type text`, `status text` (`validated`, `failed`, `committed`), `row_count int`, `error_count int`, `errors jsonb` (first 1000 errors), `payload jsonb` (the submitted rows), `created_by`, `created_at`, `committed_at`
+Readable with `import.run`; written only by `validate_import()` and `commit_import()`.
+
+**Import file formats** (the browser parses the CSV and sends rows as JSON objects with text values; at most 2000 rows):
+- `ingredients` keys: `name, category, base_unit, yield_pct, supplier, pack_name, pack_size`. One row per ingredient, optionally with one pack size (both `pack_name` and `pack_size`, in base units, or neither). Blank `yield_pct` = 100. Category matching is case-insensitive.
+- `dishes_recipes` keys: `category, dish, portion, pos_code, price, allergens, ingredient, quantity, unit, notes`. One row per recipe line; the dish name is repeated on every row; dish-level fields go on the first row of a dish (later rows leave them empty or repeat the same value). `allergens` are separated by `;`. `unit` is one of `g, kg, ml, l, pcs` and must match the ingredient's base unit dimension (kg and l are converted to g and ml). A dish row with no ingredient creates a dish without a recipe.
+- Import only creates: an existing ingredient name, dish name or POS code is an error. Ingredients must exist before the dishes that use them. Unknown menu categories are created. Imported recipes are drafts created by the importing user.
+- Numbers use a dot for decimals, no thousands separators.
 
 ---
 
@@ -240,11 +247,24 @@ All functions are `security definer`, set `search_path = public`, and check `has
 | `get_margin_report(p_org uuid)` | `jsonb` | costs.view | `{generated_at, dishes:[{menu_item_id,name,kind,version_id,complete,missing,total_cost,price,margin_pct,target_margin_pct,below_target,suggested_price}]}` for every active dish or platter with an approved recipe |
 | `set_margin_override(p_org uuid, p_menu_item_id uuid, p_category_id uuid, p_pct numeric)` | `void` | settings.manage + costs.view | Exactly one of dish or category; `p_pct` null removes the override |
 | `run_completeness_check(p_org uuid)` | `jsonb` | menu.view | Always: `dishes_without_approved_recipe`, `dishes_missing_pos_code` (ad-hoc dishes excluded), `dishes_missing_price`, `duplicate_dish_names`, `ad_hoc_dishes`. Only with recipes.edit or recipes.approve: `recipes_in_draft`, `recipes_pending_approval`. Only with costs.view: `ingredients_missing_cost`, `dishes_below_target_margin` `[{id,name,margin_pct,target_margin_pct}]`, `dishes_cost_incomplete` `[{id,name,missing}]` |
-| `validate_import(p_type text, p_rows jsonb)` | `uuid` (import job id) | import.run | Validates all rows, stores errors, writes nothing else |
-| `commit_import(p_import_job_id uuid)` | `void` | import.run | All-or-nothing; recipes land as drafts |
+| `validate_import(p_org uuid, p_type text, p_rows jsonb)` | `jsonb` | import.run | Returns `{job_id, status ('validated'|'failed'), row_count, error_count, truncated, errors:[{row, column, message}], summary}`; `row` is the 1-based data row (the file line is row + 1). Writes only the import job, no business data |
+| `commit_import(p_import_job_id uuid)` | `jsonb` | import.run | Only for a `validated` job, once. Re-checks all rows against current data and refuses if anything changed; then creates everything in one transaction and returns the counts created |
 | `log_export(p_org uuid, p_export_type text, p_scope text, p_format text, p_include_costs boolean)` | `uuid` | export.kitchen or export.full; with costs: export.full + costs.view; the blank count sheet can never include costs | Must be called and succeed **before** the file is generated |
 
-**Edge Function (service role, never in the browser):** `invite-user` — input `{ email, role }`, caller must have `users.manage`. Creates the auth user via invite and inserts the membership.
+**Team and audit functions (0007):**
+
+| Signature | Returns | Permission | Notes |
+|---|---|---|---|
+| `list_members(p_org uuid)` | `table(user_id, email, role, active, invited_by, created_at, last_sign_in_at)` | users.manage | Joins the login email; includes switched-off members |
+| `set_member_role(p_org uuid, p_user_id uuid, p_role role_key)` | `void` | users.manage | Cannot change your own role; the last-owner trigger applies; writes `memberships.role_change` to the audit log |
+| `set_member_active(p_org uuid, p_user_id uuid, p_active boolean)` | `void` | users.manage | Cannot switch off yourself; access ends immediately; writes `memberships.active_change` |
+| `add_member(p_org uuid, p_user_id uuid, p_role role_key, p_invited_by uuid)` | `uuid` | service role only | Checks that `p_invited_by` holds `users.manage` in that business; writes `memberships.invite` |
+| `list_audit_log(p_org uuid, p_limit int = 50, p_offset int = 0, p_action text = null)` | `table(id, created_at, actor_user_id, actor_email, action, entity_table, entity_id, before, after)` | audit.view | Newest first; `p_action` filters by prefix (no wildcards); limit capped at 200 |
+| `list_export_log(p_org uuid, p_limit int = 50, p_offset int = 0)` | `table(id, created_at, user_id, user_email, export_type, scope, format, include_costs)` | audit.view | Newest first; limit capped at 200 |
+
+**Edge Functions (service role, never in the browser).** Both verify the caller's own token and check `users.manage` in the given business before doing anything. Accounts use a TEMPORARY password chosen by the inviter; the person must change it at first sign-in (`user_metadata.must_change_password = true`). Passwords are never returned, logged or written to the audit log.
+- `invite-user` — input `{ organization_id, email, role, temp_password }` (password 10-72 characters). Creates a confirmed login and links it with `add_member`; if linking fails the new login is removed again. An email that already has an account gets a generic refusal (switch the existing member back on instead).
+- `reset-password` — input `{ organization_id, user_id, temp_password }`. Target must be a member of that business and not the caller. Sets a new temporary password, forces a change, and writes `memberships.password_reset` to the audit log.
 
 ---
 
@@ -278,6 +298,12 @@ All functions are `security definer`, set `search_path = public`, and check `has
 26. Costing follows the CURRENT approved version of every preparation and component dish, so a new approval or a new supplier price changes parent costs and margin alerts automatically.
 27. Cost, margin, suggested price and margin overrides are visible only with `costs.view`.
 28. Platters cannot contain preparations or other platters; dishes and preparations cannot contain component dishes; preparation nesting is limited to depth 10.
+29. An import is two steps: validate (nothing is created, errors are reported by row and column), then commit (all rows or none). A failed job can never be committed, and a validated job can be committed only once.
+30. Import never overwrites or updates existing data.
+31. Nobody can change their own role or switch off their own account.
+32. Switching a member off removes all access immediately, even if they are still signed in.
+33. Only an owner (`users.manage`) can create accounts, reset passwords or change roles; every such action is audited with the actor's email.
+34. New and reset accounts carry a temporary password and must set their own at first sign-in.
 
 ---
 
@@ -298,3 +324,5 @@ All functions are `security definer`, set `search_path = public`, and check `has
 | 2026-12-14 | v1.2 menu + draft recipes + export log (migration 0003); `log_export` takes `p_org`; margin override column deferred; rules 17-19 |
 | 2026-12-15 | v1.3 approval workflow + completeness check (migration 0004); `run_completeness_check` takes `p_org`; rules 20-22 |
 | 2026-12-16 | v1.4 preparations, platters, costing, margin overrides and margin alerts (migration 0005); margin override moved from a `menu_items` column to the `margin_overrides` table; `get_recipe_costing` returns jsonb; rules 23-28 |
+| 2026-12-16 | v1.5 CSV import (migration 0006): `validate_import(p_org, p_type, p_rows)` returns jsonb, `commit_import` returns jsonb; file formats and rules 29-30 |
+| 2026-12-17 | v1.6 team management and audit/export viewers (migration 0007) plus the `invite-user` and `reset-password` Edge Functions; rules 31-34 |

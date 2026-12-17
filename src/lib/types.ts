@@ -16,13 +16,16 @@ export type ItemCategory = (typeof ITEM_CATEGORIES)[number];
 export const BASE_UNITS = ['g', 'ml', 'pcs'] as const;
 export type BaseUnit = (typeof BASE_UNITS)[number];
 
-export type RoleName =
-  | 'owner'
-  | 'admin'
-  | 'head_chef'
-  | 'storekeeper'
-  | 'chef'
-  | 'viewer';
+export const ROLE_NAMES = [
+  'owner',
+  'admin',
+  'head_chef',
+  'storekeeper',
+  'chef',
+  'viewer',
+] as const;
+
+export type RoleName = (typeof ROLE_NAMES)[number];
 
 export type ExportType =
   | 'kitchen_menu_index_pdf'
@@ -317,4 +320,47 @@ export interface CompletenessCheckResult {
   ingredients_missing_cost?: CompletenessNamedRef[];
   dishes_below_target_margin?: CompletenessBelowMarginRef[];
   dishes_cost_incomplete?: CompletenessCostIncompleteRef[];
+}
+
+export interface TeamMemberRow {
+  user_id: string;
+  email: string;
+  role: RoleName;
+  active: boolean;
+  invited_by: string | null;
+  created_at: string;
+  last_sign_in_at: string | null;
+}
+
+export interface InviteUserResponse {
+  user_id: string;
+  email: string;
+  role: RoleName;
+}
+
+export interface ResetPasswordResponse {
+  user_id: string;
+}
+
+export interface AuditLogRow {
+  id: string;
+  created_at: string;
+  actor_user_id: string | null;
+  actor_email: string | null;
+  action: string;
+  entity_table: string | null;
+  entity_id: string | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+}
+
+export interface ExportLogRow {
+  id: string;
+  created_at: string;
+  user_id: string | null;
+  user_email: string | null;
+  export_type: string;
+  scope: string;
+  format: string;
+  include_costs: boolean;
 }

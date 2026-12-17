@@ -37,9 +37,11 @@ interface AuthContextValue {
   permissions: Set<string>;
   authError: string | null;
   idleLogoutNotice: string | null;
+  mustChangePassword: boolean;
   can: (permissionKey: string) => boolean;
   signIn: (email: string, password: string) => Promise<{ error: string | null }>;
   signOut: (reason?: string) => Promise<void>;
+  completeRequiredPasswordChange: (newPassword: string) => Promise<{ error: string | null }>;
   reloadMembership: () => Promise<void>;
   clearIdleNotice: () => void;
 }
@@ -77,6 +79,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [permissions, setPermissions] = useState<Set<string>>(() => new Set());
   const [authError, setAuthError] = useState<string | null>(null);
   const [idleLogoutNotice, setIdleLogoutNotice] = useState<string | null>(null);
+  const [mustChangePassword, setMustChangePassword] = useState<boolean>(false);
 
   const lastActivityRef = useRef<number>(Date.now());
   const mountedRef = useRef<boolean>(true);
@@ -89,6 +92,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setRole(null);
     setOrgSettings(null);
     setPermissions(new Set());
+    setMustChangePassword(false);
   }, []);
 
   const loadUserWorkspace = useCallback(async () => {
@@ -119,6 +123,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!mountedRef.current) return;
         setUserId(currentUser.id);
         setEmail(currentUser.email ?? null);
+        setMustChangePassword(currentUser.user_metadata?.must_change_password === true);
 
         const { data: memberships, error: membershipError } = await supabase
           .from('memberships')
@@ -329,6 +334,45 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [loadUserWorkspace],
   );
 
+  const completeRequiredPasswordChange = useCallback(
+    async (newPassword: string): Promise<{ error: string | null }> => {
+      if (!isSupabaseConfigured) {
+        return { error: 'Application is not configured.' };
+      }
+      if (newPassword.length < 10 || newPassword.length > 72) {
+        return { error: 'Password must be 10 to 72 characters.' };
+      }
+
+      const supabase = getSupabaseClient();
+      try {
+        const { data, error } = await supabase.auth.updateUser({
+          password: newPassword,
+          data: { must_change_password: false },
+        });
+
+        if (error) {
+          return {
+            error: toFriendlyError(
+              { message: error.message, status: error.status },
+              'Could not update your password. Please try again.',
+            ),
+          };
+        }
+
+        if (mountedRef.current) {
+          setMustChangePassword(data.user?.user_metadata?.must_change_password === true);
+          lastActivityRef.current = Date.now();
+        }
+        return { error: null };
+      } catch (err) {
+        return {
+          error: toFriendlyError(err, 'Could not update your password. Please try again.'),
+        };
+      }
+    },
+    [],
+  );
+
   const can = useCallback(
     (permissionKey: string): boolean => {
       return permissions.has(permissionKey);
@@ -351,9 +395,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       permissions,
       authError,
       idleLogoutNotice,
+      mustChangePassword,
       can,
       signIn,
       signOut,
+      completeRequiredPasswordChange,
       reloadMembership: loadUserWorkspace,
       clearIdleNotice,
     }),
@@ -367,9 +413,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       permissions,
       authError,
       idleLogoutNotice,
+      mustChangePassword,
       can,
       signIn,
       signOut,
+      completeRequiredPasswordChange,
       loadUserWorkspace,
       clearIdleNotice,
     ],

@@ -1,17 +1,24 @@
 import {
   CheckCircle2,
   ChefHat,
+  ChevronDown,
   ClipboardCheck,
   Coins,
+  History,
+  KeyRound,
   LogOut,
   Package,
   Printer,
   Settings,
   Upload,
+  Users,
   UtensilsCrossed,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type ComponentType, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
+import { PasswordChangeForm } from './PasswordChangeForm';
+import { SheetModal } from './SheetModal';
+import { SuccessBanner } from './StateViews';
 import { formatRoleLabel, useAuth } from '../lib/auth';
 import { APPROVALS_UPDATED_EVENT } from '../lib/recipeStatus';
 import { getSupabaseClient } from '../lib/supabase';
@@ -30,6 +37,30 @@ export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
   const canApproveRecipes = can('recipes.approve');
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number | null>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [passwordChangedNotice, setPasswordChangedNotice] = useState<string | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(e.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAccountMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [accountMenuOpen]);
 
   const loadPendingApprovalsCount = useCallback(async () => {
     if (!canApproveRecipes || !organizationId) {
@@ -120,6 +151,20 @@ export function AppShell({ children }: { children: ReactNode }) {
       visible: can('costs.view'),
     },
     {
+      to: '/team',
+      label: 'Team',
+      mobileLabel: 'Team',
+      icon: Users,
+      visible: can('users.manage'),
+    },
+    {
+      to: '/activity',
+      label: 'Activity',
+      mobileLabel: 'Activity',
+      icon: History,
+      visible: can('audit.view'),
+    },
+    {
       to: '/settings',
       label: 'Settings',
       mobileLabel: 'Settings',
@@ -143,27 +188,70 @@ export function AppShell({ children }: { children: ReactNode }) {
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0 min-w-0">
-            {email && (
-              <span
-                className="text-xs text-stone-600 truncate max-w-[100px] sm:max-w-[220px] md:max-w-[280px]"
-                title={email}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
+            <div className="relative" ref={accountMenuRef}>
+              <button
+                type="button"
+                onClick={() => setAccountMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={accountMenuOpen}
+                aria-label="Account menu"
+                className="min-h-[44px] px-2.5 py-1.5 rounded-lg hover:bg-stone-100 inline-flex items-center gap-2 transition-colors max-w-full"
               >
-                {email}
-              </span>
-            )}
-            <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-medium bg-stone-100 text-stone-800 border border-stone-200 whitespace-nowrap shrink-0">
-              {roleLabel}
-            </span>
-            <button
-              type="button"
-              onClick={() => void signOut()}
-              aria-label="Sign out"
-              className="min-h-[44px] min-w-[44px] sm:px-3 py-2 rounded-lg text-xs font-medium text-stone-700 hover:text-stone-900 hover:bg-stone-100 inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-            >
-              <LogOut className="w-4 h-4" aria-hidden="true" />
-              <span className="hidden sm:inline">Sign out</span>
-            </button>
+                {email && (
+                  <span
+                    className="text-xs text-stone-700 truncate max-w-[110px] sm:max-w-[200px] md:max-w-[260px]"
+                    title={email}
+                  >
+                    {email}
+                  </span>
+                )}
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-medium bg-stone-100 text-stone-800 border border-stone-200 whitespace-nowrap shrink-0">
+                  {roleLabel}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-stone-500 shrink-0" aria-hidden="true" />
+              </button>
+
+              {accountMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Account options"
+                  className="absolute right-0 mt-1.5 w-64 bg-white border border-stone-200 rounded-xl shadow-lg py-1.5 z-50"
+                >
+                  <div className="px-3.5 py-2 border-b border-stone-100">
+                    <p className="text-xs font-mono text-stone-900 truncate">{email ?? 'Signed in'}</p>
+                    <p className="text-[11px] text-stone-500 mt-0.5">{roleLabel}</p>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      setPasswordChangedNotice(null);
+                      setChangePasswordOpen(true);
+                    }}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-left text-sm text-stone-700 hover:bg-stone-50 flex items-center gap-2.5 whitespace-nowrap"
+                  >
+                    <KeyRound className="w-4 h-4 text-stone-500 shrink-0" aria-hidden="true" />
+                    <span>Change my password</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      void signOut();
+                    }}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-left text-sm text-red-700 hover:bg-red-50 flex items-center gap-2.5 whitespace-nowrap"
+                  >
+                    <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>Sign out</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -217,9 +305,39 @@ export function AppShell({ children }: { children: ReactNode }) {
         )}
 
         <main className="flex-1 min-w-0 px-3.5 sm:px-6 lg:px-8 py-5 sm:py-7 pb-24 lg:pb-10 print:p-0">
+          {passwordChangedNotice && (
+            <div className="mb-4 no-print">
+              <SuccessBanner message={passwordChangedNotice} />
+            </div>
+          )}
           {children}
         </main>
       </div>
+
+      {/* Change My Password Modal */}
+      <SheetModal
+        open={changePasswordOpen}
+        onClose={() => setChangePasswordOpen(false)}
+        title="Change my password"
+        subtitle={email ?? undefined}
+      >
+        <PasswordChangeForm
+          submitLabel="Update password"
+          onSuccess={() => {
+            setChangePasswordOpen(false);
+            setPasswordChangedNotice('Your password has been updated.');
+          }}
+          secondaryAction={
+            <button
+              type="button"
+              onClick={() => setChangePasswordOpen(false)}
+              className="w-full min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-lg border border-stone-300 bg-white text-stone-700 hover:bg-stone-50"
+            >
+              Cancel
+            </button>
+          }
+        />
+      </SheetModal>
 
       {/* Mobile / Tablet Bottom Tab Bar */}
       {navItems.length > 0 && (
@@ -227,10 +345,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           aria-label="Mobile navigation"
           className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-stone-200 no-print"
         >
-          <div
-            className="grid h-14 max-w-2xl mx-auto"
-            style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}
-          >
+          <div className="flex items-stretch h-14 max-w-2xl mx-auto overflow-x-auto">
             {navItems.map((item) => {
               const Icon = item.icon;
               const showMobileBadge = typeof item.badgeCount === 'number' && item.badgeCount > 0;
@@ -239,7 +354,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                   key={item.to}
                   to={item.to}
                   className={({ isActive }) =>
-                    `min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-medium transition-colors px-0.5 ${
+                    `min-h-[44px] min-w-[64px] flex-1 shrink-0 flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-medium transition-colors px-1.5 ${
                       isActive
                         ? 'text-emerald-800'
                         : 'text-stone-500 hover:text-stone-800'
@@ -254,7 +369,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                       </span>
                     )}
                   </span>
-                  <span className="truncate max-w-full">{item.mobileLabel}</span>
+                  <span className="whitespace-nowrap">{item.mobileLabel}</span>
                 </NavLink>
               );
             })}

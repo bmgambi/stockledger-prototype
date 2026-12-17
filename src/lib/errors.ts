@@ -247,9 +247,81 @@ export function toFriendlyError(err: unknown, fallback?: string): string {
     return 'One of the values is not allowed. Quantities must be above 0 and yield between 1 and 100.';
   }
 
-  // Unexpected error: log raw error to console only
-  console.warn('[StockLedger Kitchen]', err);
+  // Team management rules
+  if (message.includes('own role') || message.includes('cannot change your own role')) {
+    return 'You cannot change your own role.';
+  }
+
+  if (
+    message.includes('switch off yourself') ||
+    message.includes('deactivate yourself') ||
+    message.includes('own account')
+  ) {
+    return 'You cannot switch off your own account.';
+  }
+
+  if (message.includes('last active owner') || message.includes('last owner')) {
+    return 'There must always be at least one active owner.';
+  }
+
+  if (message.includes('member not found')) {
+    return 'That person is no longer on your team. Refresh the list.';
+  }
+
+  // Password update rules
+  if (message.includes('new password should be different')) {
+    return 'Choose a new password that is different from your temporary password.';
+  }
+
+  if (
+    message.includes('password') &&
+    (message.includes('at least') ||
+      message.includes('10') ||
+      message.includes('72') ||
+      message.includes('length') ||
+      message.includes('weak') ||
+      message.includes('character'))
+  ) {
+    return 'Password must be 10 to 72 characters.';
+  }
+
+  // Unexpected error: log raw error message only (never raw objects that might carry sensitive fields)
+  console.warn('[StockLedger Kitchen]', rawMessage || 'Unexpected error');
   return fallback ?? 'Something went wrong. Please try again.';
+}
+
+export async function extractEdgeFunctionError(
+  error: unknown,
+  permissionDeniedMessage = "You don't have permission to manage users.",
+): Promise<string> {
+  try {
+    const errObj = error as {
+      status?: number;
+      context?: { status?: number; json?: () => Promise<unknown> };
+    } | null;
+    const ctx = errObj?.context;
+    const status = ctx?.status ?? errObj?.status;
+
+    if (status === 403) {
+      return permissionDeniedMessage;
+    }
+
+    if (ctx && typeof ctx.json === 'function') {
+      const body = await ctx.json();
+      if (body && typeof body === 'object') {
+        const record = body as { error?: unknown; message?: unknown };
+        if (typeof record.error === 'string' && record.error.trim().length > 0) {
+          return record.error.trim();
+        }
+        if (typeof record.message === 'string' && record.message.trim().length > 0) {
+          return record.message.trim();
+        }
+      }
+    }
+  } catch {
+    // Fall back to generic message below
+  }
+  return 'Something went wrong. Please try again.';
 }
 
 export function toFriendlyCommitImportError(err: unknown): string {
@@ -288,4 +360,41 @@ export function toFriendlyCommitImportError(err: unknown): string {
 
   console.warn('[StockLedger Kitchen]', err);
   return 'Something went wrong. Nothing was imported.';
+}
+
+export function toFriendlySettingsError(err: unknown): string {
+  if (!err) {
+    return 'Something went wrong. Please try again.';
+  }
+
+  const errorObj: ErrorLike =
+    typeof err === 'object' && err !== null
+      ? (err as ErrorLike)
+      : { message: typeof err === 'string' ? err : '' };
+
+  const code = (errorObj.code ?? '').toString().toUpperCase();
+  const rawMessage = [errorObj.message, errorObj.details, errorObj.hint]
+    .filter(Boolean)
+    .join(' ');
+  const message = rawMessage.toLowerCase();
+
+  if (message.includes('unknown timezone')) {
+    return 'Choose a time zone from the list.';
+  }
+
+  if (code === '23514' || message.includes('check constraint')) {
+    return 'One of the values is not allowed (cutoff hour 0–23, margin 0–99.99, currency 3 letters).';
+  }
+
+  if (
+    code === '42501' ||
+    code === 'PGRST301' ||
+    errorObj.status === 403 ||
+    message.includes('permission denied') ||
+    message.includes('row-level security')
+  ) {
+    return "You don't have permission to change settings.";
+  }
+
+  return toFriendlyError(err);
 }

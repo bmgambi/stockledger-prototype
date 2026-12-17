@@ -1,9 +1,10 @@
-import { Edit3 } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import Decimal from 'decimal.js';
+import { Edit3, Search } from 'lucide-react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { SheetModal } from '../components/SheetModal';
 import { ErrorBanner, SuccessBanner } from '../components/StateViews';
 import { formatRoleLabel, useAuth } from '../lib/auth';
-import { toFriendlyError } from '../lib/errors';
+import { toFriendlySettingsError } from '../lib/errors';
 import {
   decimalToPayloadNumber,
   formatMoney,
@@ -11,6 +12,39 @@ import {
   parseDecimal,
 } from '../lib/format';
 import { getSupabaseClient } from '../lib/supabase';
+
+const FALLBACK_TIMEZONES = [
+  'Africa/Nairobi',
+  'Africa/Kampala',
+  'Africa/Dar_es_Salaam',
+  'Africa/Kigali',
+  'Africa/Addis_Ababa',
+  'Africa/Lagos',
+  'Africa/Johannesburg',
+  'Africa/Cairo',
+  'Europe/London',
+  'Europe/Paris',
+  'Asia/Dubai',
+  'America/New_York',
+  'UTC',
+];
+
+function getSupportedTimeZones(): string[] {
+  try {
+    const supportedValuesOf = (
+      Intl as unknown as { supportedValuesOf?: (key: string) => string[] }
+    ).supportedValuesOf;
+    if (typeof supportedValuesOf === 'function') {
+      const list = supportedValuesOf('timeZone');
+      if (Array.isArray(list) && list.length > 0) {
+        return list;
+      }
+    }
+  } catch {
+    // Fall back to curated timezone list
+  }
+  return FALLBACK_TIMEZONES;
+}
 
 export function SettingsPage() {
   const {
@@ -26,6 +60,7 @@ export function SettingsPage() {
   const canViewCosts = can('costs.view');
   const canManageSettings = can('settings.manage');
   const sortedPermissions = Array.from(permissions).sort((a, b) => a.localeCompare(b));
+  const supportedTimeZones = useMemo(() => getSupportedTimeZones(), []);
 
   const cutoffHour = orgSettings?.business_day_cutoff_hour;
   const formattedCutoff =
@@ -37,19 +72,32 @@ export function SettingsPage() {
   const [businessName, setBusinessName] = useState('');
   const [currencyCode, setCurrencyCode] = useState('');
   const [timezone, setTimezone] = useState('');
+  const [tzSearch, setTzSearch] = useState('');
   const [cutoffInput, setCutoffInput] = useState('4');
   const [requiredMarginInput, setRequiredMarginInput] = useState('');
   const [priceRoundingInput, setPriceRoundingInput] = useState('');
-  const [requireMfa, setRequireMfa] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+
+  const filteredTimeZones = useMemo(() => {
+    const q = tzSearch.trim().toLowerCase();
+    const matches = q
+      ? supportedTimeZones.filter((tz) => tz.toLowerCase().includes(q))
+      : supportedTimeZones;
+
+    if (timezone && !matches.includes(timezone)) {
+      return [timezone, ...matches];
+    }
+    return matches;
+  }, [supportedTimeZones, tzSearch, timezone]);
 
   const openEditModal = () => {
     if (!canManageSettings || !orgSettings) return;
     setBusinessName(orgSettings.business_name);
     setCurrencyCode(orgSettings.currency_code);
     setTimezone(orgSettings.timezone);
+    setTzSearch('');
     setCutoffInput(String(orgSettings.business_day_cutoff_hour ?? 4));
     setRequiredMarginInput(
       canViewCosts &&
@@ -65,14 +113,14 @@ export function SettingsPage() {
         ? String(orgSettings.price_rounding)
         : '',
     );
-    setRequireMfa(orgSettings.require_mfa_for_admins ?? true);
     setFormError(null);
+    setSaveSuccess(null);
     setEditOpen(true);
   };
 
   const handleSaveSettings = async (e: FormEvent) => {
     e.preventDefault();
-    if (!organizationId || !canManageSettings) return;
+    if (!organizationId || !canManageSettings || !orgSettings) return;
     setFormError(null);
 
     const trimmedName = businessName.trim();
@@ -83,42 +131,91 @@ export function SettingsPage() {
       setFormError('Business name is required.');
       return;
     }
-    if (!trimmedCurrency) {
-      setFormError('Currency code is required.');
+    if (!/^[A-Z]{3}$/.test(trimmedCurrency)) {
+      setFormError('Currency code must be exactly 3 capital letters (e.g. KES).');
       return;
     }
-    if (!trimmedTimezone) {
-      setFormError('Timezone is required.');
+    if (!trimmedTimezone || !supportedTimeZones.includes(trimmedTimezone)) {
+      setFormError('Choose a time zone from the list.');
       return;
     }
 
     const parsedCutoff = Number(cutoffInput.trim());
     if (!Number.isInteger(parsedCutoff) || parsedCutoff < 0 || parsedCutoff > 23) {
-      setFormError('Business-day cutoff hour must be a whole number from 0 to 23.');
+      setFormError('Business day cutoff hour must be a whole number from 0 to 23.');
       return;
     }
 
     let payloadMargin: number | null = null;
     let payloadRounding: number | null = null;
+    let marginChanged = false;
+    let roundingChanged = false;
 
     if (canViewCosts) {
-      if (requiredMarginInput.trim().length > 0) {
-        const marginDec = parseDecimal(requiredMarginInput);
-        if (!marginDec || marginDec.lt(0) || marginDec.gt(99.99)) {
-          setFormError('Target margin must be between 0 and 99.99%.');
+      const marginTrimmed = requiredMarginInput.trim();
+      if (marginTrimmed.length === 0) {
+        if (
+          orgSettings.required_margin_pct !== null &&
+          orgSettings.required_margin_pct !== undefined
+        ) {
+          setFormError('Default target margin is required (0 to 99.99%).');
           return;
         }
-        payloadMargin = decimalToPayloadNumber(marginDec, 2);
+      } else {
+        const marginDec = parseDecimal(marginTrimmed);
+        if (!marginDec || marginDec.lt(0) || marginDec.gt(99.99)) {
+          setFormError('Default target margin must be between 0 and 99.99%.');
+          return;
+        }
+        const origMargin =
+          orgSettings.required_margin_pct !== null &&
+          orgSettings.required_margin_pct !== undefined
+            ? new Decimal(orgSettings.required_margin_pct)
+            : null;
+        if (!origMargin || !marginDec.eq(origMargin)) {
+          payloadMargin = decimalToPayloadNumber(marginDec, 2);
+          marginChanged = true;
+        }
       }
 
-      if (priceRoundingInput.trim().length > 0) {
-        const roundingDec = parseDecimal(priceRoundingInput);
-        if (!roundingDec || roundingDec.lte(0)) {
-          setFormError('Price rounding step must be greater than 0.');
+      const roundingTrimmed = priceRoundingInput.trim();
+      if (roundingTrimmed.length === 0) {
+        if (orgSettings.price_rounding !== null && orgSettings.price_rounding !== undefined) {
+          setFormError('Price rounding step must be above 0.');
           return;
         }
-        payloadRounding = decimalToPayloadNumber(roundingDec, 2);
+      } else {
+        const roundingDec = parseDecimal(roundingTrimmed);
+        if (!roundingDec || roundingDec.lte(0)) {
+          setFormError('Price rounding step must be above 0.');
+          return;
+        }
+        const origRounding =
+          orgSettings.price_rounding !== null && orgSettings.price_rounding !== undefined
+            ? new Decimal(orgSettings.price_rounding)
+            : null;
+        if (!origRounding || !roundingDec.eq(origRounding)) {
+          payloadRounding = decimalToPayloadNumber(roundingDec, 2);
+          roundingChanged = true;
+        }
       }
+    }
+
+    const nameChanged = trimmedName !== orgSettings.business_name;
+    const currencyChanged = trimmedCurrency !== orgSettings.currency_code;
+    const timezoneChanged = trimmedTimezone !== orgSettings.timezone;
+    const cutoffChanged = parsedCutoff !== orgSettings.business_day_cutoff_hour;
+
+    if (
+      !nameChanged &&
+      !currencyChanged &&
+      !timezoneChanged &&
+      !cutoffChanged &&
+      !marginChanged &&
+      !roundingChanged
+    ) {
+      setEditOpen(false);
+      return;
     }
 
     setSaving(true);
@@ -126,25 +223,25 @@ export function SettingsPage() {
       const supabase = getSupabaseClient();
       const { error } = await supabase.rpc('update_org_settings', {
         p_org: organizationId,
-        p_business_name: trimmedName,
-        p_currency_code: trimmedCurrency,
-        p_timezone: trimmedTimezone,
-        p_required_margin_pct: canViewCosts ? payloadMargin : null,
-        p_price_rounding: canViewCosts ? payloadRounding : null,
-        p_business_day_cutoff_hour: parsedCutoff,
-        p_require_mfa_for_admins: requireMfa,
+        p_business_name: nameChanged ? trimmedName : null,
+        p_currency_code: currencyChanged ? trimmedCurrency : null,
+        p_timezone: timezoneChanged ? trimmedTimezone : null,
+        p_required_margin_pct: canViewCosts && marginChanged ? payloadMargin : null,
+        p_price_rounding: canViewCosts && roundingChanged ? payloadRounding : null,
+        p_business_day_cutoff_hour: cutoffChanged ? parsedCutoff : null,
+        p_require_mfa_for_admins: null,
       });
 
       if (error) {
-        setFormError(toFriendlyError(error));
+        setFormError(toFriendlySettingsError(error));
         return;
       }
 
       setEditOpen(false);
-      setSaveSuccess('Business settings updated.');
+      setSaveSuccess('Settings saved');
       await reloadMembership();
     } catch (err) {
-      setFormError(toFriendlyError(err));
+      setFormError(toFriendlySettingsError(err));
     } finally {
       setSaving(false);
     }
@@ -192,26 +289,36 @@ export function SettingsPage() {
             </dd>
           </div>
           <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-            <dt className="text-stone-500">Currency</dt>
+            <dt className="text-stone-500">Currency code</dt>
             <dd className="font-mono font-medium text-stone-900">
               {orgSettings?.currency_code ?? '—'}
             </dd>
           </div>
           <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-            <dt className="text-stone-500">Timezone</dt>
+            <dt className="text-stone-500">Time zone</dt>
             <dd className="font-mono text-stone-900">
               {orgSettings?.timezone ?? '—'}
             </dd>
           </div>
           <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-            <dt className="text-stone-500">Business-day cutoff hour</dt>
-            <dd className="font-mono text-stone-900">
+            <div>
+              <dt className="text-stone-500">Business day cutoff hour</dt>
+              <p className="text-xs text-stone-400 mt-0.5">
+                Sales after midnight count toward the previous day until this hour. 4 means 4:00 AM.
+              </p>
+            </div>
+            <dd className="font-mono text-stone-900 shrink-0">
               {formattedCutoff}
             </dd>
           </div>
           <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-            <dt className="text-stone-500">Require MFA for admins</dt>
-            <dd className="font-medium text-stone-900">
+            <div>
+              <dt className="text-stone-500">Require MFA for owners and admins</dt>
+              <p className="text-xs text-stone-400 mt-0.5">
+                Two-step sign-in setup is coming in a later update.
+              </p>
+            </div>
+            <dd className="font-medium text-stone-900 shrink-0">
               {orgSettings?.require_mfa_for_admins === undefined
                 ? '—'
                 : orgSettings.require_mfa_for_admins
@@ -222,7 +329,7 @@ export function SettingsPage() {
           {canViewCosts && (
             <>
               <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                <dt className="text-stone-500">Default target margin</dt>
+                <dt className="text-stone-500">Default target margin %</dt>
                 <dd className="font-mono font-medium text-stone-900">
                   {orgSettings?.required_margin_pct !== null &&
                   orgSettings?.required_margin_pct !== undefined
@@ -231,8 +338,13 @@ export function SettingsPage() {
                 </dd>
               </div>
               <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                <dt className="text-stone-500">Suggested price rounding step</dt>
-                <dd className="font-mono font-medium text-stone-900">
+                <div>
+                  <dt className="text-stone-500">Price rounding step</dt>
+                  <p className="text-xs text-stone-400 mt-0.5">
+                    Suggested prices are rounded up to this step
+                  </p>
+                </div>
+                <dd className="font-mono font-medium text-stone-900 shrink-0">
                   {orgSettings?.price_rounding !== null &&
                   orgSettings?.price_rounding !== undefined
                     ? formatMoney(orgSettings.price_rounding, orgSettings.currency_code)
@@ -321,10 +433,15 @@ export function SettingsPage() {
                   id="settings-currency"
                   type="text"
                   required
+                  maxLength={3}
                   value={currencyCode}
-                  onChange={(e) => setCurrencyCode(e.target.value)}
+                  onChange={(e) => setCurrencyCode(e.target.value.toUpperCase())}
+                  placeholder="KES"
                   className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono uppercase bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
                 />
+                <p className="text-xs text-stone-500 mt-1">
+                  Exactly 3 capital letters (e.g. KES).
+                </p>
               </div>
 
               <div>
@@ -332,7 +449,7 @@ export function SettingsPage() {
                   htmlFor="settings-cutoff"
                   className="block text-sm font-medium text-stone-700 mb-1.5"
                 >
-                  Business-day cutoff hour (0–23)
+                  Business day cutoff hour (0–23)
                 </label>
                 <input
                   id="settings-cutoff"
@@ -344,25 +461,50 @@ export function SettingsPage() {
                   onChange={(e) => setCutoffInput(e.target.value)}
                   className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
                 />
+                <p className="text-xs text-stone-500 mt-1">
+                  Sales after midnight count toward the previous day until this hour. 4 means 4:00 AM.
+                </p>
               </div>
             </div>
 
-            <div>
+            <div className="space-y-2">
               <label
-                htmlFor="settings-timezone"
-                className="block text-sm font-medium text-stone-700 mb-1.5"
+                htmlFor="settings-timezone-search"
+                className="block text-sm font-medium text-stone-700"
               >
-                Timezone
+                Time zone
               </label>
-              <input
+              <div className="relative">
+                <Search
+                  className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  id="settings-timezone-search"
+                  type="search"
+                  value={tzSearch}
+                  onChange={(e) => setTzSearch(e.target.value)}
+                  placeholder="Search time zones (e.g. Africa/Nairobi)..."
+                  aria-label="Search time zones"
+                  className="w-full min-h-[44px] pl-9 pr-3 py-2 text-sm bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
+                />
+              </div>
+              <select
                 id="settings-timezone"
-                type="text"
-                required
+                aria-label="Time zone"
                 value={timezone}
                 onChange={(e) => setTimezone(e.target.value)}
-                placeholder="Africa/Nairobi"
                 className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
-              />
+              >
+                {filteredTimeZones.map((tz) => (
+                  <option key={tz} value={tz}>
+                    {tz}
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-stone-500">
+                Showing {filteredTimeZones.length} of {supportedTimeZones.length} time zones.
+              </p>
             </div>
 
             {canViewCosts && (
@@ -372,7 +514,7 @@ export function SettingsPage() {
                     htmlFor="settings-margin"
                     className="block text-sm font-medium text-stone-700 mb-1.5"
                   >
-                    Default target margin (%)
+                    Default target margin %
                   </label>
                   <input
                     id="settings-margin"
@@ -383,6 +525,7 @@ export function SettingsPage() {
                     placeholder="60.00"
                     className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
                   />
+                  <p className="text-xs text-stone-500 mt-1">0 to 99.99%</p>
                 </div>
 
                 <div>
@@ -390,7 +533,7 @@ export function SettingsPage() {
                     htmlFor="settings-rounding"
                     className="block text-sm font-medium text-stone-700 mb-1.5"
                   >
-                    Suggested price rounding ({currencyCode || orgSettings?.currency_code || ''})
+                    Price rounding step ({currencyCode || orgSettings?.currency_code || ''})
                   </label>
                   <input
                     id="settings-rounding"
@@ -401,21 +544,30 @@ export function SettingsPage() {
                     placeholder="10.00"
                     className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono bg-white border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-800/20 focus:border-emerald-800"
                   />
+                  <p className="text-xs text-stone-500 mt-1">
+                    Suggested prices are rounded up to this step
+                  </p>
                 </div>
               </div>
             )}
 
-            <label className="min-h-[44px] flex items-center gap-2.5 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={requireMfa}
-                onChange={(e) => setRequireMfa(e.target.checked)}
-                className="w-4 h-4 rounded border-stone-300 text-emerald-800 focus:ring-emerald-800"
-              />
-              <span className="text-sm text-stone-700">
-                Require MFA for admins and owners
-              </span>
-            </label>
+            <div className="bg-stone-50 border border-stone-200 rounded-lg px-3.5 py-3 space-y-1">
+              <div className="flex items-center justify-between gap-2 text-sm">
+                <span className="font-medium text-stone-700">
+                  Require MFA for owners and admins
+                </span>
+                <span className="font-medium text-stone-900">
+                  {orgSettings?.require_mfa_for_admins === undefined
+                    ? '—'
+                    : orgSettings.require_mfa_for_admins
+                      ? 'Enabled'
+                      : 'Disabled'}
+                </span>
+              </div>
+              <p className="text-xs text-stone-500">
+                Two-step sign-in setup is coming in a later update.
+              </p>
+            </div>
 
             <div className="pt-2 flex flex-col-reverse sm:flex-row justify-end gap-2.5">
               <button

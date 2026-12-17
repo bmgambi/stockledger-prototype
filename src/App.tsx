@@ -2,12 +2,14 @@ import { Info, X } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
+import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen';
 import { NoMembershipScreen } from './components/NoMembershipScreen';
 import { NotConfiguredScreen } from './components/NotConfiguredScreen';
 import { EmptyState, ErrorBanner, LoadingRows } from './components/StateViews';
 import { AuthProvider, useAuth } from './lib/auth';
 import { isSupabaseConfigured } from './lib/supabase';
 import { ApprovalsPage } from './pages/ApprovalsPage';
+import { AuditPage } from './pages/AuditPage';
 import { ChecklistPage } from './pages/ChecklistPage';
 import { CostsPage } from './pages/CostsPage';
 import { ExportsPage } from './pages/ExportsPage';
@@ -17,6 +19,7 @@ import { LoginPage } from './pages/LoginPage';
 import { MenuPage } from './pages/MenuPage';
 import { RecipeEditorPage } from './pages/RecipeEditorPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { TeamPage } from './pages/TeamPage';
 
 function PermissionGate({
   allowed,
@@ -131,6 +134,24 @@ function AuthenticatedRoutes() {
             </PermissionGate>
           }
         />
+        <Route
+          path="/team"
+          element={
+            can('users.manage') ? <TeamPage /> : <Navigate to={defaultRoute} replace />
+          }
+        />
+        <Route
+          path="/activity"
+          element={
+            can('audit.view') ? <AuditPage /> : <Navigate to={defaultRoute} replace />
+          }
+        />
+        <Route
+          path="/audit"
+          element={
+            can('audit.view') ? <AuditPage /> : <Navigate to={defaultRoute} replace />
+          }
+        />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to={defaultRoute} replace />} />
       </Routes>
@@ -139,7 +160,7 @@ function AuthenticatedRoutes() {
 }
 
 function AppContent() {
-  const { status, authError, reloadMembership, signOut } = useAuth();
+  const { status, authError, mustChangePassword, reloadMembership, signOut } = useAuth();
   const [showMigrationNote, setShowMigrationNote] = useState(true);
 
   // Clear any legacy local-mode test data from browser storage on first load
@@ -197,6 +218,17 @@ function AppContent() {
         {migrationBanner}
         <div className="flex-1">
           <LoginPage />
+        </div>
+      </div>
+    );
+  }
+
+  if (mustChangePassword) {
+    return (
+      <div className="min-h-screen bg-[#F8F8F7] flex flex-col">
+        {migrationBanner}
+        <div className="flex-1">
+          <ForcePasswordChangeScreen />
         </div>
       </div>
     );
